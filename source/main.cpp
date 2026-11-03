@@ -1722,6 +1722,23 @@ static char g_jxs_ctrl_url[JC_TEXT_MAX] = {0};
 static Fl_Input* g_jxs_dest_input = nullptr;
 static Fl_Input* g_jxs_dest_port = nullptr;
 
+/* Stream shape: camera-side, restart-required, sent with the destination.
+ * Index 0 of every table is "camera default" -> the node leaves the field
+ * untouched. The label arrays are static because Fl_Choice stores the pointer,
+ * not a copy. */
+static Fl_Choice* g_jxs_stream_res = nullptr;
+static Fl_Choice* g_jxs_stream_fps = nullptr;
+static Fl_Choice* g_jxs_stream_bpp = nullptr;
+static Fl_Choice* g_jxs_stream_audio = nullptr;
+static const char* const kJxsResLabels[] = {"camera default", "1280x720", "1920x1080", "3840x2160"};
+static const char* const kJxsResValues[] = {"", "1280x720", "1920x1080", "3840x2160"};
+static const char* const kJxsFpsLabels[] = {"camera default", "24", "25", "30", "50", "60"};
+static const int kJxsFpsValues[] = {0, 24, 25, 30, 50, 60};
+static const char* const kJxsBppLabels[] = {"camera default", "3 bpp", "4 bpp", "6 bpp", "8 bpp"};
+static const int kJxsBppValues[] = {0, 3, 4, 6, 8};
+static const char* const kJxsAudioLabels[] = {"leave unchanged", "enabled", "disabled"};
+static const int kJxsAudioValues[] = {-1, 1, 0};
+
 static void jxs_controls_apply_cb(Fl_Button*, void*)
 {
   if (g_jxs_ctrl_url[0] == '\0')
@@ -2239,17 +2256,34 @@ void btn_jxs_controls_cb(Fl_Button*, void*)
   g_jxs_dest_input = new Fl_Input(180, y, 250, 25, "Stream destination");
   g_jxs_dest_port = new Fl_Input(445, y, 60, 25, "port");
   g_jxs_dest_port->value("5001");
-  Fl_Button* setdest = new Fl_Button(180, y + 30, 130, 25, "Set destination");
+
+  /* Stream shape. Each choice falls back to "camera default", which sends an
+   * empty value so the node keeps whatever it has. */
+  g_jxs_stream_res = new Fl_Choice(180, y + 30, 150, 25, "Resolution");
+  for (const char* l : kJxsResLabels) g_jxs_stream_res->add(l);
+  g_jxs_stream_res->value(0);
+  g_jxs_stream_fps = new Fl_Choice(400, y + 30, 105, 25, "fps");
+  for (const char* l : kJxsFpsLabels) g_jxs_stream_fps->add(l);
+  g_jxs_stream_fps->value(0);
+
+  g_jxs_stream_bpp = new Fl_Choice(180, y + 60, 150, 25, "Bits/pixel");
+  for (const char* l : kJxsBppLabels) g_jxs_stream_bpp->add(l);
+  g_jxs_stream_bpp->value(0);
+  g_jxs_stream_audio = new Fl_Choice(400, y + 60, 105, 25, "Audio");
+  for (const char* l : kJxsAudioLabels) g_jxs_stream_audio->add(l);
+  g_jxs_stream_audio->value(0);
+
+  Fl_Button* setdest = new Fl_Button(180, y + 90, 130, 25, "Set destination");
   setdest->callback((Fl_Callback*)jxs_controls_dest_cb);
-  Fl_Button* apply = new Fl_Button(320, y + 30, 110, 25, "Apply hot");
+  Fl_Button* apply = new Fl_Button(320, y + 90, 110, 25, "Apply hot");
   apply->callback((Fl_Callback*)jxs_controls_apply_cb);
-  new Fl_Box(25, y + 60, 480, 20,
+  new Fl_Box(25, y + 120, 480, 20,
              "restart_required controls are read-only; the destination restarts the stream.");
 
   // --- Match cameras: drive the shared image-match helper on THIS camera (the slave)
   //     against a chosen master. The Pi node is the intended master (the flatter reference).
   g_match_slave_slot = static_cast<size_t>(sel);
-  g_match_master_choice = new Fl_Choice(180, y + 95, 250, 25, "Match master");
+  g_match_master_choice = new Fl_Choice(180, y + 155, 250, 25, "Match master");
   g_match_master_choice->tooltip(
       "The camera to match TO. The Raspberry Pi node is the intended master: it is the flatter "
       "reference (no tone curve), so this camera is bent to it.");
@@ -2265,13 +2299,13 @@ void btn_jxs_controls_cb(Fl_Button*, void*)
     if (static_cast<int>(reinterpret_cast<intptr_t>(
             g_match_master_choice->menu()[e].user_data())) == def_master)
       g_match_master_choice->value(e);
-  g_match_absolute = new Fl_Check_Button(25, y + 125, 340, 25, "Exposure pinned (score absolute)");
+  g_match_absolute = new Fl_Check_Button(25, y + 185, 340, 25, "Exposure pinned (score absolute)");
   g_match_absolute->tooltip(
       "Off while both cameras are on auto exposure: the shape score is the honest measure then. "
       "On once the exposure is pinned: the absolute score is.");
-  g_match_button = new Fl_Button(180, y + 155, 130, 25, "Match cameras");
+  g_match_button = new Fl_Button(180, y + 215, 130, 25, "Match cameras");
   g_match_button->callback((Fl_Callback*)jxs_controls_match_cb);
-  g_match_status = new Fl_Box(25, y + 185, 480, 20, "Match: idle");
+  g_match_status = new Fl_Box(25, y + 245, 480, 20, "Match: idle");
   g_match_status->copy_label("Match: idle");
   g_match_status->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
 
@@ -2293,11 +2327,30 @@ static void jxs_controls_dest_cb(Fl_Button*, void*)
     return;
   }
   const std::string port_str = fmt::format("{}", port);
+
+  // The stream shape travels with the destination: all four keys restart the
+  // node's stream, so one write covers them and the camera restarts once.
+  auto pick_idx = [](Fl_Choice* c, int n) {
+    const int v = c ? c->value() : 0;
+    return (v >= 0 && v < n) ? v : 0;
+  };
+  jc_stream_cfg_t cfg{};
+  cfg.dest = dest;
+  cfg.port = port_str.c_str();
+  cfg.resolution = kJxsResValues[pick_idx(g_jxs_stream_res, 4)];
+  cfg.fps = kJxsFpsValues[pick_idx(g_jxs_stream_fps, 6)];
+  cfg.bpp = kJxsBppValues[pick_idx(g_jxs_stream_bpp, 5)];
+  cfg.audio = kJxsAudioValues[pick_idx(g_jxs_stream_audio, 3)];
+
   char resp[JC_TEXT_MAX] = {0};
   char err[JC_ERR_MAX] = {0};
-  if (jc_node_set_destination(g_jxs_ctrl_url, dest, port_str.c_str(), resp, sizeof resp,
-                              err, sizeof err))
-    logAppend(fmt::format("Controls: destination set to {}:{} (the camera restarts its stream)", dest, port));
+  if (jc_node_configure_stream(g_jxs_ctrl_url, &cfg, resp, sizeof resp, err, sizeof err))
+    logAppend(fmt::format(
+        "Controls: {}:{} bpp={} res={} fps={} audio={} (the camera restarts its stream)", dest, port,
+        cfg.bpp ? std::to_string(cfg.bpp) : "unchanged",
+        (cfg.resolution && *cfg.resolution) ? cfg.resolution : "unchanged",
+        cfg.fps ? std::to_string(cfg.fps) : "unchanged",
+        cfg.audio < 0 ? "unchanged" : (cfg.audio ? "on" : "off")));
   else
     logAppend(fmt::format("Controls: destination refused ({})", err));
 }

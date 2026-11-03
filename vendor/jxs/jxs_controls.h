@@ -412,6 +412,33 @@ void jc_match_best(const jc_match_t *s, jc_curve_t *out);
 bool jc_match_apply(const char *base_url, const jc_curve_t *c, char *err,
 		    size_t errcap);
 
+/*
+ * The stream SHAPE a node is asked for. Every field is one of the
+ * restart-required keys of POST /api/config - changing any of them re-inits the
+ * encoder and drops the stream for 1-3 s, so this is a deliberate, destructive
+ * write and never a live control.
+ *
+ * A field left NULL/0 is sent as "" and the node leaves it unchanged (the node's
+ * own convention for these keys). bpp is bits per pixel; resolution is "WxH".
+ */
+typedef struct {
+	const char *dest;       /* host, host:port, or udp://host:port */
+	const char *port;       /* used when dest carries no port */
+	int         bpp;        /* bits per pixel; 0 = unchanged */
+	const char *resolution; /* "WxH"; NULL = unchanged */
+	int         fps;        /* frames per second; 0 = unchanged */
+	int         audio;      /* 1 on, 0 off, -1 = unchanged */
+} jc_stream_cfg_t;
+
+/*
+ * Configure a node's stream shape in ONE write: destination, bpp, resolution and
+ * frame rate together. Separate writes would restart the node once per field.
+ * Returns false and fills err on transport failure or a non-2xx reply; the reply
+ * body lands in resp so a caller can log the node's own words.
+ */
+bool jc_node_configure_stream(const char *base_url, const jc_stream_cfg_t *cfg,
+			      char *resp, size_t cap, char *err, size_t errcap);
+
 #ifdef __cplusplus
 }
 #endif

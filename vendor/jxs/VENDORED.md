@@ -43,3 +43,13 @@ cp <plugin>/src/{jxs_ts.c,jxs_ts.h,s302m.c,s302m.h} vendor/jxs/
 sha256sum vendor/jxs/jxs_ts.c vendor/jxs/jxs_ts.h vendor/jxs/s302m.c vendor/jxs/s302m.h
 # then update the table above and the expected_* values in test/vendored_jxs_hash.cmake
 ```
+
+## jxs_controls.{c,h}
+
+Re-copied from `obs-jxs-camera/src/` to carry `jc_node_configure_stream()` (stream
+shape: bpp, resolution, fps, audio). Guarded by `test/vendored_jxs_hash.cmake` from
+this change on - these two were vendored but NOT guarded before, which is exactly
+how a vendored module drifts.
+
+    db97604b97732a1972d7ff79f0b48bff5c039810a53f0b9aea579ba869a57c91  jxs_controls.c
+    e961623b7642c88c2a396fdc3d454892be94427bc555afe60bef53d59edd661a  jxs_controls.h
