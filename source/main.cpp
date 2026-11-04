@@ -3330,13 +3330,24 @@ static GstElement* build_jxs_capture_pipeline(size_t i)
   // stream"). The socket is injected via the "socket" property after parse
   // (classic udpsrc has no IP_MULTICAST_ALL property), so the string carries no
   // multicast-group/multicast-source - that join happens on the raw socket.
+  // The queue between udpsrc and tsdemux MUST be time-bounded, not buffer-bounded.
+  // udpsrc emits ONE buffer per UDP datagram, and these cameras send ~1316-byte
+  // datagrams, so "max-size-buffers=8" was ~10 KB of TS - about 0.5 ms of video at
+  // 174 Mbit/s. Any scheduling hiccup longer than that dropped datagrams mid-PES,
+  // and tsdemux then forwarded a TRUNCATED PES whose JPEG XS header would not parse:
+  // the decoder logged "Invalid Header frame" once per frame and discarded the
+  // fragment. Measured: 1,798/min = 30/s = exactly one per frame, live only, and
+  // it never reproduced from the same bytes decoded offline (PROJECT.md). A 200 ms
+  // time bound rides out scheduler jitter while still bounding end-to-end latency;
+  // unlimited buffers here would let a stall grow the queue without limit.
   if (cam.transport == osr::JxsTransport::Multicast) {
     pipelineStr += fmt::format(
         "udpsrc name=jxsudpsrc buffer-size=4194304 ! "
-        "queue max-size-buffers=8 ! ");
+        "queue max-size-buffers=0 max-size-bytes=0 max-size-time=200000000 ! ");
   } else {
     pipelineStr += fmt::format(
-        "udpsrc port={} buffer-size=4194304 ! queue max-size-buffers=8 ! ",
+        "udpsrc port={} buffer-size=4194304 ! "
+        "queue max-size-buffers=0 max-size-bytes=0 max-size-time=200000000 ! ",
         cam.port);
   }
   if (cam.mode == osr::JxsRecordMode::Passthrough) {
