@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <csignal>
 #include <ctime>
 
 #include <pthread.h>
@@ -4311,6 +4312,35 @@ static void stop_session()
   stop_session_impl(false);
 }
 
+// A service stop (SIGTERM) or Ctrl-C has to leave by the same door as the Stop button: Fl::run()
+// returns and the shutdown after it finalises every camera's take. The handler may only record the
+// request - nothing else is safe from a signal context - so the FLTK loop turns it into the quit.
+static volatile sig_atomic_t shutdown_requested = 0;
+
+static void request_shutdown(int)
+{
+  shutdown_requested = 1;
+}
+
+static void shutdown_poll(void *)
+{
+  if (shutdown_requested == 0) {
+    Fl::repeat_timeout(0.1, shutdown_poll, nullptr);
+    return;
+  }
+
+  shutdown_requested = 0;
+  Fl::remove_timeout(shutdown_poll, nullptr);
+
+  // FLTK 1.3 has no Fl::quit(): run() returns once no window is shown, so hiding every top-level
+  // window is how a program asks the loop to end.
+  for (Fl_Window *w = Fl::first_window(); w;) {
+    Fl_Window *next = Fl::next_window(w);
+    w->hide();
+    w = next;
+  }
+}
+
 void btn_preview_cb(Fl_Button*, void*)
 {
   // Wait out a shutdown still in flight so a take never starts on half-torn-down state.
@@ -4469,6 +4499,17 @@ auto main() -> int
   Fl::lock();
   initUi();
   findDevices();
+
+  // SIGTERM is what `systemctl --user stop` sends. Route it through the loop so the shutdown below
+  // runs - finalising every take - instead of the process dying with truncated files.
+  struct sigaction shutdown_action;
+  memset(&shutdown_action, 0, sizeof(shutdown_action));
+  shutdown_action.sa_handler = request_shutdown;
+  sigemptyset(&shutdown_action.sa_mask);
+  sigaction(SIGTERM, &shutdown_action, nullptr);
+  sigaction(SIGINT, &shutdown_action, nullptr);
+  Fl::add_timeout(0.1, shutdown_poll, nullptr);
+
   const int result = Fl::run();
 
   // Stop everything cleanly before the process goes away. Every camera finalises its own file and
