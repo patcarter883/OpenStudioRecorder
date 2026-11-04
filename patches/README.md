@@ -33,6 +33,48 @@ separate compliance decision.
 
 Read MXF timecode with `ffmpeg -i` — **`ffprobe` cannot display it** and will report nothing.
 
+## `0004-mxfmux-index-gaps-segments-and-discontinuities.patch`
+
+**What it fixes.** Three defects in the index path of `gst_mxf_mux_handle_buffer` — the part of the
+element that was never finished. Upstream `main` is byte-identical to 1.28.6 here and carries all
+three, and no MR or issue exists for any of them.
+
+1. **It aborts on a timeline gap.** `MXFIndexEntry.temporal_offset` is a `gint8`, so a position
+   difference beyond ±127 edit units cannot be expressed — and the code asserted instead:
+   `g_assert (index_pos_diff < 127 && index_pos_diff >= -127)`. A dropped-frame burst, an HDMI signal
+   dropout or re-sync, or a clock step of more than ~4.2 s at 30 fps killed the process: no bus error,
+   no EOS, no file footer, every camera in the process lost. It is **not** network-specific — a plain
+   capture pipeline that drops every other frame reproduces it with no transport involved.
+2. **Every index segment after the first claimed position 0.** A new segment copied the previous
+   segment's `index_start_position` instead of advancing by its `index_duration`, so any recording
+   longer than `max_segment_size` (5957 frames — 3 min 19 s at 30 fps) had wrong positions from the
+   second segment on.
+3. **No discontinuity handling.** `sink_event` handled only `TAG` and `CAPS`, and `pad->pos` was reset
+   only by a full element reset, so a source that restarted its timeline (a new segment, or a flush)
+   was indistinguishable from an enormous gap.
+
+**What the patch does.** A gap beyond ±127 edit units opens a new index table segment at the frame's
+own presentation position and re-bases the pad, so the jump is recorded as an MXF position
+discontinuity. Segment rollover starts at `prev.index_start_position + prev.index_duration`.
+`GST_EVENT_SEGMENT` and `GST_EVENT_FLUSH_STOP` set a per-pad `rebase` flag that the next buffer
+adopts. The assertion is gone — the out-of-range case is handled, not suppressed.
+
+**Verified** on 1.28.8 with `tools/test-mxfmux-index.sh` (DNxHR, 720p, deterministic cases):
+
+| case | stock / 0001-0003 | with 0004 |
+|---|---|---|
+| clean 120 frames | one segment `0..120` | one segment `0..120` |
+| every other frame dropped (400) | SIGABRT, core dumped | completes; segments `0..127`, `254..73` |
+| 6200 frames (rollover) | 2nd segment starts at `0` | 2nd segment starts at `5957` |
+
+The gap file decodes to exactly the 200 frames that survived, and the 6200-frame file reads 6200
+packets with zero non-monotonic DTS. The patch also applies cleanly to the 1.28.6 source the capture
+box runs.
+
+**Not covered.** Only the first essence stream is indexed, as before (`index_sid`/`body_sid` come from
+essence container 0). That is what a video recorder needs; indexing additional tracks means one index
+table per essence container and is a separate change.
+
 ## Applicability
 
 Applies to gst-plugins-bad **1.28.6**, **1.28.7** and current `main` (1.29.x): the

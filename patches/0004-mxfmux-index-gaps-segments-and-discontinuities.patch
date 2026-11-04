@@ -1,0 +1,223 @@
+--- a/gst/mxf/mxfmux.c
++++ b/gst/mxf/mxfmux.c
+@@ -63,6 +63,10 @@
+   guint64 pos;
+   GstClockTime last_timestamp;
+ 
++  /* Set when the source timeline restarts (a new segment, or a flush): the next buffer
++   * re-bases pos onto its own presentation position instead of being read as a gap. */
++  gboolean rebase;
++
+   MXFMetadataFileDescriptor *descriptor;
+ 
+   GstAdapter *adapter;
+@@ -291,6 +295,7 @@
+ 
+     pad->pos = 0;
+     pad->last_timestamp = 0;
++    pad->rebase = FALSE;
+     pad->descriptor = NULL;
+     pad->have_complete_edit_unit = FALSE;
+ 
+@@ -455,6 +460,15 @@
+     case GST_EVENT_TAG:
+       /* TODO: do something with the tags */
+       break;
++    case GST_EVENT_SEGMENT:
++      /* A new segment means the source timeline restarted: its presentation positions no
++       * longer line up with the edit units already written. Re-base on the next buffer
++       * rather than treating the jump as a gap. */
++      GST_MXF_MUX_PAD (aggpad)->rebase = TRUE;
++      break;
++    case GST_EVENT_FLUSH_STOP:
++      GST_MXF_MUX_PAD (aggpad)->rebase = TRUE;
++      break;
+     case GST_EVENT_CAPS:{
+       GstCaps *caps;
+ 
+@@ -1283,6 +1297,44 @@
+   0x0d, 0x01, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00
+ };
+ 
++/* Append an index table segment starting at @start_position and make it the current one.
++ *
++ * An index entry's temporal_offset is a signed 8-bit field, so a position difference of more
++ * than 127 edit units cannot be expressed inside a segment. Segments are how MXF represents a
++ * position discontinuity, so both the ordinary rollover at max_segment_size and a timeline
++ * jump use this. */
++static MXFIndexTableSegment *
++gst_mxf_mux_add_index_segment (GstMXFMux * mux, GstMXFMuxPad * pad,
++    guint64 start_position, gint max_segment_size)
++{
++  MXFIndexTableSegment s;
++
++  memset (&s, 0, sizeof (s));
++
++  mxf_uuid_init (&s.instance_id, mux->metadata);
++  memcpy (&s.index_edit_rate, &pad->source_track->edit_rate,
++      sizeof (s.index_edit_rate));
++  s.index_start_position = start_position;
++  s.index_duration = 0;
++  s.edit_unit_byte_count = 0;
++  s.index_sid =
++      mux->preface->content_storage->essence_container_data[0]->index_sid;
++  s.body_sid =
++      mux->preface->content_storage->essence_container_data[0]->body_sid;
++  s.slice_count = 0;
++  s.pos_table_count = 0;
++  s.n_delta_entries = 0;
++  s.delta_entries = NULL;
++  s.n_index_entries = 0;
++  s.index_entries = g_new0 (MXFIndexEntry, max_segment_size);
++
++  g_array_append_val (mux->index_table, s);
++  mux->current_index_pos = mux->index_table->len - 1;
++
++  return &g_array_index (mux->index_table, MXFIndexTableSegment,
++      mux->current_index_pos);
++}
++
+ static GstFlowReturn
+ gst_mxf_mux_handle_buffer (GstMXFMux * mux, GstMXFMuxPad * pad)
+ {
+@@ -1348,41 +1400,19 @@
+     MXFIndexTableSegment *segment;
+     const gint max_segment_size = G_MAXUINT16 / 11;
+ 
+-    if (mux->index_table->len == 0 ||
+-        g_array_index (mux->index_table, MXFIndexTableSegment,
++    if (mux->index_table->len == 0) {
++      gst_mxf_mux_add_index_segment (mux, pad, 0, max_segment_size);
++    } else if (g_array_index (mux->index_table, MXFIndexTableSegment,
+             mux->current_index_pos).index_duration >= max_segment_size) {
++      /* Roll over. This segment's positions are contiguous with the previous one's, so the
++       * next starts where the previous ended; copying the previous START (as upstream did)
++       * makes every segment after the first claim position 0. */
++      MXFIndexTableSegment *prev =
++          &g_array_index (mux->index_table, MXFIndexTableSegment,
++          mux->current_index_pos);
+ 
+-      if (mux->index_table->len > 0)
+-        mux->current_index_pos++;
+-
+-      if (mux->index_table->len <= mux->current_index_pos) {
+-        MXFIndexTableSegment s;
+-
+-        memset (&s, 0, sizeof (s));
+-
+-        mxf_uuid_init (&s.instance_id, mux->metadata);
+-        memcpy (&s.index_edit_rate, &pad->source_track->edit_rate,
+-            sizeof (s.index_edit_rate));
+-        if (mux->index_table->len > 0)
+-          s.index_start_position =
+-              g_array_index (mux->index_table, MXFIndexTableSegment,
+-              mux->index_table->len - 1).index_start_position;
+-        else
+-          s.index_start_position = 0;
+-        s.index_duration = 0;
+-        s.edit_unit_byte_count = 0;
+-        s.index_sid =
+-            mux->preface->content_storage->essence_container_data[0]->index_sid;
+-        s.body_sid =
+-            mux->preface->content_storage->essence_container_data[0]->body_sid;
+-        s.slice_count = 0;
+-        s.pos_table_count = 0;
+-        s.n_delta_entries = 0;
+-        s.delta_entries = NULL;
+-        s.n_index_entries = 0;
+-        s.index_entries = g_new0 (MXFIndexEntry, max_segment_size);
+-        g_array_append_val (mux->index_table, s);
+-      }
++      gst_mxf_mux_add_index_segment (mux, pad,
++          prev->index_start_position + prev->index_duration, max_segment_size);
+     }
+     segment =
+         &g_array_index (mux->index_table, MXFIndexTableSegment,
+@@ -1401,44 +1431,47 @@
+           gst_util_uint64_scale_round (pts, pad->source_track->edit_rate.n,
+           pad->source_track->edit_rate.d * GST_SECOND);
+ 
+-      index_pos_diff = pts_pos - pad->pos;
++      if (pad->rebase) {
++        /* The source restarted its timeline: accept its position instead of counting the
++         * restart as a gap. */
++        pad->pos = pts_pos;
++        pad->rebase = FALSE;
++      }
++
++      index_pos_diff = (gint64) pts_pos - (gint64) pad->pos;
+       pts_index_pos = mux->current_index_pos;
+       pts_segment_pos = segment->n_index_entries;
+-      if (index_pos_diff >= 0) {
++
++      if (index_pos_diff >= 127 || index_pos_diff <= -127) {
++        /* Out of range for the int8 temporal_offset: the timeline jumped (dropped frames, a
++         * capture re-sync, a clock step). Start a new index segment at this frame's own
++         * position and re-base, so the jump becomes a recorded discontinuity instead of an
++         * abort. */
++        GST_DEBUG_OBJECT (pad,
++            "index position jumped by %" G_GINT64_FORMAT
++            " edit units at position %" G_GUINT64_FORMAT
++            "; starting a new index segment", index_pos_diff, pts_pos);
++
++        segment = gst_mxf_mux_add_index_segment (mux, pad, pts_pos,
++            max_segment_size);
++        pad->pos = pts_pos;
++        pts_index_pos = mux->current_index_pos;
++        pts_segment_pos = segment->n_index_entries;
++        index_pos_diff = 0;
++      } else if (index_pos_diff >= 0) {
+         while (pts_segment_pos + index_pos_diff >= max_segment_size) {
+           index_pos_diff -= max_segment_size - pts_segment_pos;
+           pts_segment_pos = 0;
+           pts_index_pos++;
+ 
+           if (pts_index_pos >= mux->index_table->len) {
+-            MXFIndexTableSegment s;
+-
+-            memset (&s, 0, sizeof (s));
+-
+-            mxf_uuid_init (&s.instance_id, mux->metadata);
+-            memcpy (&s.index_edit_rate, &pad->source_track->edit_rate,
+-                sizeof (s.index_edit_rate));
+-            if (mux->index_table->len > 0)
+-              s.index_start_position =
+-                  g_array_index (mux->index_table, MXFIndexTableSegment,
+-                  mux->index_table->len - 1).index_start_position;
+-            else
+-              s.index_start_position = 0;
+-            s.index_duration = 0;
+-            s.edit_unit_byte_count = 0;
+-            s.index_sid =
+-                mux->preface->content_storage->
+-                essence_container_data[0]->index_sid;
+-            s.body_sid =
+-                mux->preface->content_storage->
+-                essence_container_data[0]->body_sid;
+-            s.slice_count = 0;
+-            s.pos_table_count = 0;
+-            s.n_delta_entries = 0;
+-            s.delta_entries = NULL;
+-            s.n_index_entries = 0;
+-            s.index_entries = g_new0 (MXFIndexEntry, max_segment_size);
+-            g_array_append_val (mux->index_table, s);
++            MXFIndexTableSegment *prev =
++                &g_array_index (mux->index_table, MXFIndexTableSegment,
++                mux->index_table->len - 1);
++
++            gst_mxf_mux_add_index_segment (mux, pad,
++                prev->index_start_position + prev->index_duration,
++                max_segment_size);
+           }
+         }
+       } else {
+@@ -1453,7 +1486,8 @@
+         }
+       }
+       if (pts_index_pos != G_MAXUINT64) {
+-        g_assert (index_pos_diff < 127 && index_pos_diff >= -127);
++        /* index_pos_diff is inside the int8 temporal_offset range: anything outside it
++         * opened a segment of its own above, so no assertion is needed here. */
+         pts_segment =
+             &g_array_index (mux->index_table, MXFIndexTableSegment,
+             pts_index_pos);
