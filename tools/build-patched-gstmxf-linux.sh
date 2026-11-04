@@ -78,6 +78,17 @@ fi
 # --- 3. apply the patch (fail fast if the base version is wrong) -----------------
 cd "$SRC_DIR"
 
+# A tarball has no git state; initialise + commit the pristine tree so `git apply` behaves
+# exactly as it does on a developer machine, and so "already applied" is detectable.
+# This must happen BEFORE the clean-tree checkout below: a first run on a fresh tarball has
+# no repository yet, and `git checkout` aborts the whole script under `set -e`.
+[ -d .git ] || git init -q .
+
+if ! git rev-parse --verify -q HEAD >/dev/null 2>&1; then
+  git add -A >/dev/null 2>&1
+  git -c user.email=build@local -c user.name=build commit -qm "pristine $GST_VERSION" >/dev/null 2>&1 || true
+fi
+
 # Start from a clean tree. A patch whose CONTENT changed between revisions cannot be
 # detected by the reverse-check below: the old version is applied, the new one does not
 # match it, and `git apply` fails. That is exactly what happened when patch 0003 grew its
@@ -85,14 +96,6 @@ cd "$SRC_DIR"
 # script's own scratch checkout, so resetting the files the patches touch is safe and
 # makes the run genuinely idempotent rather than idempotent-only-if-nothing-moved.
 git checkout -- gst/mxf/
-[ -d .git ] || git init -q .
-
-# A tarball has no git state; initialise + commit the pristine tree so `git apply` behaves
-# exactly as it does on a developer machine, and so "already applied" is detectable.
-if ! git rev-parse --verify -q HEAD >/dev/null 2>&1; then
-  git add -A >/dev/null 2>&1
-  git -c user.email=build@local -c user.name=build commit -qm "pristine $GST_VERSION" >/dev/null 2>&1 || true
-fi
 
 for PATCH in "${PATCHES[@]}"; do
   if git apply -p1 --check --reverse "$PATCH" >/dev/null 2>&1; then
