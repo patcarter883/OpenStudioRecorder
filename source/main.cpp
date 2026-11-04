@@ -4316,6 +4316,7 @@ static void stop_session()
 // returns and the shutdown after it finalises every camera's take. The handler may only record the
 // request - nothing else is safe from a signal context - so the FLTK loop turns it into the quit.
 static volatile sig_atomic_t shutdown_requested = 0;
+static bool shutdown_in_progress = false;
 
 static void request_shutdown(int)
 {
@@ -4324,21 +4325,32 @@ static void request_shutdown(int)
 
 static void shutdown_poll(void *)
 {
-  if (shutdown_requested == 0) {
-    Fl::repeat_timeout(0.1, shutdown_poll, nullptr);
-    return;
+  if (shutdown_requested != 0) {
+    shutdown_requested = 0;
+    shutdown_in_progress = true;
+    // Stop on a worker thread exactly as the Stop button does, and only end the loop once it has
+    // finished: the camera threads need the event loop alive to wind down, so stopping after
+    // Fl::run() has returned deadlocks them.
+    osr::log(std::string("shutdown: signal received - finalising the take"));
+    osr::app.shutdown_thread = std::async(std::launch::async, stop_session);
   }
 
-  shutdown_requested = 0;
-  Fl::remove_timeout(shutdown_poll, nullptr);
-
-  // FLTK 1.3 has no Fl::quit(): run() returns once no window is shown, so hiding every top-level
-  // window is how a program asks the loop to end.
-  for (Fl_Window *w = Fl::first_window(); w;) {
-    Fl_Window *next = Fl::next_window(w);
-    w->hide();
-    w = next;
+  if (shutdown_in_progress) {
+    if (osr::app.shutdown_thread.valid()
+        && osr::app.shutdown_thread.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      osr::log(std::string("shutdown: session stopped - exiting"));
+      Fl::remove_timeout(shutdown_poll, nullptr);
+      // FLTK 1.3 has no Fl::quit(): run() returns once no window is shown.
+      for (Fl_Window *w = Fl::first_window(); w;) {
+        Fl_Window *next = Fl::next_window(w);
+        w->hide();
+        w = next;
+      }
+      return;
+    }
   }
+
+  Fl::repeat_timeout(0.1, shutdown_poll, nullptr);
 }
 
 void btn_preview_cb(Fl_Button*, void*)
@@ -4512,15 +4524,21 @@ auto main() -> int
 
   const int result = Fl::run();
 
-  // Stop everything cleanly before the process goes away. Every camera finalises its own file and
-  // its thread is joined, instead of being left running into static destruction.
-  osr::app.run.store(false);
-  osr::app.stop_requested.store(true);
-  stop_session();
-  if (osr::app.shutdown_thread.valid())
-    osr::app.shutdown_thread.wait();
-  if (osr::app.preview_thread.valid())
-    osr::app.preview_thread.wait();
+  // A signal-driven shutdown has already stopped the session on a worker thread, with the event loop
+  // still running (see shutdown_poll); only the join is left. Otherwise stop everything here, so every
+  // camera finalises its own file and its thread is joined instead of running into static destruction.
+  if (shutdown_in_progress) {
+    if (osr::app.shutdown_thread.valid())
+      osr::app.shutdown_thread.wait();
+  } else {
+    osr::app.run.store(false);
+    osr::app.stop_requested.store(true);
+    stop_session();
+    if (osr::app.shutdown_thread.valid())
+      osr::app.shutdown_thread.wait();
+    if (osr::app.preview_thread.valid())
+      osr::app.preview_thread.wait();
+  }
 
   return result;
 }
