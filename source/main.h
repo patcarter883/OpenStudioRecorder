@@ -100,7 +100,9 @@ struct Config
 {
   // std::vector<GstDevice*> sources;
   std::vector<GstDevice*> video_sources;
-  std::vector<GstDevice*> audio_sources;
+  // Parallel to video_sources: the audio devices each source records as its own tracks. Empty for
+  // a source with no audio; a JXS camera's audio comes from the camera, not from here.
+  std::vector<std::vector<GstDevice*>> audio_sources;
   std::vector<std::string> filenames;  // Maps to sources: filenames[i] is the
                                        // output file for sources[i]
 
@@ -175,6 +177,7 @@ struct App
 
   GstDevice* selected_video_device = nullptr;
   GstDevice* selected_audio_device = nullptr;
+  GstDevice* selected_audio_device_2 = nullptr;   // the optional second device of a new source
 
   std::atomic_bool run = true;              // whole-application run flag
   std::atomic_bool recording = false;       // a take is open and cameras should keep running

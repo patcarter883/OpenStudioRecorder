@@ -11,6 +11,7 @@
 #include <iostream>
 #include <set>
 #include <string>
+#include <utility>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -50,6 +51,7 @@
 
 #include "jxs_discovery.h"
 #include "range_declaration.h"  // ColorRange + the unit/encoded mapping (shared with the test)
+#include "audio_routing.h"      // session audio field + the per-device branch names (shared with the test)
 // The recorder's glue onto the VENDORED JPEG XS demux (vendor/jxs/jxs_ts.c). Plain C, and its
 // header carries its own extern "C" guard, so it needs no wrapper here - like jxs_controls.h, which
 // self-guards too.
@@ -840,6 +842,81 @@ static std::string alsa_card_key(GstStructure* props)
   return card;
 }
 
+// The second audio slot of a source, and the two buttons that add/drop audio devices on the source
+// selected in the list. Built in code because the .fl cannot be regenerated here (no fluid on the
+// build hosts) - the .fl's single chooser stays slot 1, so the existing workflow is unchanged and
+// the list grows beside it.
+static Fl_Choice* g_audio_select_2 = nullptr;
+
+static void cb_audio_source_select_2(Fl_Widget*, void* data)
+{
+  osr::app.selected_audio_device_2 = static_cast<GstDevice*>(data);
+}
+
+// The device source the operator has selected in the list; kNoSourceSelected when the selection is a
+// JXS camera (which carries its own audio) or nothing is selected.
+static constexpr size_t kNoSourceSelected = static_cast<size_t>(-1);
+
+static size_t selected_device_source_index()
+{
+  const int row = osr::app.ui->browser_source_list->value();
+  if (row <= 0 || static_cast<size_t>(row) > osr::config.video_sources.size())
+    return kNoSourceSelected;
+  return static_cast<size_t>(row - 1);
+}
+
+static void cb_add_audio_device(Fl_Button*, void*)
+{
+  const size_t index = selected_device_source_index();
+  if (index == kNoSourceSelected)
+  {
+    logAppend("Audio: select a device source in the list first (a JXS camera carries its own audio).");
+    return;
+  }
+  GstDevice* device = osr::app.selected_audio_device_2;
+  if (device == nullptr)
+  {
+    logAppend("Audio: choose a device in the Audio 2 list first.");
+    return;
+  }
+  std::vector<GstDevice*>& audio = osr::config.audio_sources[index];
+  if (std::find(audio.begin(), audio.end(), device) != audio.end())
+  {
+    logAppend("Audio: that device is already a track of this source.");
+    return;
+  }
+  audio.push_back(device);
+  update_source_list();
+}
+
+static void cb_drop_audio_device(Fl_Button*, void*)
+{
+  const size_t index = selected_device_source_index();
+  if (index == kNoSourceSelected || osr::config.audio_sources[index].empty())
+  {
+    logAppend("Audio: select a device source with a track to drop.");
+    return;
+  }
+  osr::config.audio_sources[index].pop_back();
+  update_source_list();
+}
+
+// Placed in the Recording Settings group's free corner (the .fl's widget positions are absolute).
+static void build_audio_device_widgets(UserInterface* ui)
+{
+  g_audio_select_2 = new Fl_Choice(119, 265, 225, 20, "Audio 2");
+  g_audio_select_2->down_box(FL_BORDER_BOX);
+  ui->main_window->add(g_audio_select_2);
+
+  auto* add = new Fl_Button(119, 290, 105, 20, "Add Audio");
+  add->callback((Fl_Callback*)cb_add_audio_device);
+  ui->main_window->add(add);
+
+  auto* drop = new Fl_Button(240, 290, 105, 20, "Drop Audio");
+  drop->callback((Fl_Callback*)cb_drop_audio_device);
+  ui->main_window->add(drop);
+}
+
 static void refresh_audio_sources()
 {
   auto device_list = gst_device_monitor_get_devices(osr::app.audio_monitor);
@@ -870,6 +947,22 @@ static void refresh_audio_sources()
   }
   if (!devices.empty())
     osr::app.ui->audio_source_select->value(1);  // FLTK counts items from 1
+
+  if (g_audio_select_2 != nullptr)
+  {
+    // Slot 2 starts at "(none)": a source keeps its single-track default unless the operator picks
+    // a second device here.
+    g_audio_select_2->clear();
+    g_audio_select_2->add("(none)", 0, (Fl_Callback*)cb_audio_source_select_2, (void*)nullptr, 0);
+    for (GstDevice* device : devices)
+    {
+      auto* device_name = gst_device_get_display_name(device);
+      g_audio_select_2->add(device_name, 0, (Fl_Callback*)cb_audio_source_select_2, device, 0);
+      g_free(device_name);
+    }
+    g_audio_select_2->value(1);
+    osr::app.selected_audio_device_2 = nullptr;
+  }
   Fl::unlock();
   Fl::awake();
   // g_list_free_full(device_list, (GDestroyNotify)gst_object_unref);
@@ -907,6 +1000,7 @@ static void initUi()
 {
   osr::app.ui = new UserInterface;
   osr::app.ui->logDisplay->buffer(new Fl_Text_Buffer);
+  build_audio_device_widgets(osr::app.ui);
   // show() takes (int argc, char** argv): 0 is "no arguments to parse". NULL is a
   // pointer constant and does not belong in the int parameter.
   osr::app.ui->show(0, nullptr);
@@ -1010,18 +1104,72 @@ static bool is_pipewire_device(GstStructure* props)
   return (node != nullptr && *node != '\0') || (serial != nullptr && *serial != '\0');
 }
 
+// The audio devices a source records, in order. An out-of-range slot (a JXS camera, or a source
+// whose entry was never written) reads as an empty list, so every caller can index blindly.
+static const std::vector<GstDevice*>& audio_devices_of(size_t i)
+{
+  static const std::vector<GstDevice*> none;
+  return i < osr::config.audio_sources.size() ? osr::config.audio_sources[i] : none;
+}
+
+// The branches a device source actually records: one per device that some known element can open,
+// with that element's chain. A device nothing can open gets no branch and no IPC producer, so its
+// (i,k) name is never used by one pipeline and expected by another.
+static std::vector<std::pair<size_t, std::string>> audio_branches_of(size_t i)
+{
+  std::vector<std::pair<size_t, std::string>> branches;
+  const std::vector<GstDevice*>& devices = audio_devices_of(i);
+  for (size_t k = 0; k < devices.size(); ++k)
+  {
+    const std::string element = audio_source_element(devices[k]);
+    if (!element.empty())
+      branches.emplace_back(k, element);
+  }
+  return branches;
+}
+
+// The number of audio tracks a source writes. A JXS camera's audio is one stream inside its own
+// transport stream; a device source has one track per openable device.
+static size_t audio_track_count(size_t i)
+{
+  if (is_jxs(i))
+    return source_audio(i) ? 1 : 0;
+  return audio_branches_of(i).size();
+}
+
+// The operator-facing name of one track: the device's display name, or the camera's own stream.
+static std::string audio_track_label(size_t i, size_t k)
+{
+  if (is_jxs(i))
+    return "302M in stream";
+  const std::vector<GstDevice*>& devices = audio_devices_of(i);
+  if (k >= devices.size() || devices[k] == nullptr)
+    return "?";
+  gchar* name = gst_device_get_display_name(devices[k]);
+  std::string label = name != nullptr ? name : "?";
+  g_free(name);
+  return label;
+}
+
+// The PCM depth that reaches the muxer. audioconvert would otherwise leave the choice to the muxer,
+// and mxfmux picks 32-bit from our F32LE source. S24LE is the conventional broadcast mezzanine depth
+// and the most interoperable one for NLE ingest. The muxer accepts S16LE/S24LE/S32LE and writes back
+// whichever depth it is handed, so this is a choice, not a constraint.
+static constexpr const char* kRecordPcmCaps = "audio/x-raw,format=S24LE";
+
 static bool source_audio(size_t i)
 {
   if (is_jxs(i)) {
     const osr::JxsCamera& cam = jxs_of(i);
     return cam.audio && cam.mode != osr::JxsRecordMode::ToMkv;
   }
-  if (!(i < osr::config.audio_sources.size() && osr::config.audio_sources[i] != nullptr))
-    return false;
-  // A device no known element can open has no audio leg. Returning true here would make the preview
+  // A device no known element can open has no audio leg. Returning true there would make the preview
   // and the encode leg wait for a producer that never appears - an audiomixer with no input never
-  // prerolls - so the answer has to come from the device, in the one place that decides it.
-  return !audio_source_element(osr::config.audio_sources[i]).empty();
+  // prerolls - so the answer has to come from the devices, in the one place that decides it.
+  std::vector<std::string> elements;
+  for (GstDevice* device : audio_devices_of(i))
+    elements.push_back(audio_source_element(device));
+  return osr::source_has_audio_element(elements);
 }
 
 // (the device-camera arm of source_audio is folded into the definition above)
@@ -1031,11 +1179,14 @@ static bool source_audio(size_t i)
 // tab-separated on purpose: this file is written and read by this code alone, and a text format that
 // can be read with `cat` beats a half-written parser for a struct we would have to serialise anyway.
 //
-//   v	1
+//   v	2
 //   codec	<dnxhr|prores>
 //   quality	<low|medium|high>
-//   device	<capture node>	<audio identity>	<filename>
+//   device	<capture node>	<audio identity>[|<audio identity>...]	<filename>
 //   jxs	<host>	<api_port>	<name>	<transport>	<group>	<group_index>	<port>	<mode>	<audio>	<filename>
+//
+// The device line's audio field is '-' when the source has no audio. A v1 file's device line has a
+// single identity and no '|', which loads as a one-element list (see audio_routing.h).
 //
 // Sources are restored by IDENTITY, never by index: /dev/videoN renumbers across reboots and a
 // restarted monitor hands back different objects. A source that is not present is reported and left
@@ -1129,7 +1280,7 @@ static void save_session()
   if (!out.is_open())
     return;
 
-  out << "v\t1\n";
+  out << "v\t" << osr::kSessionVersion << "\n";
   out << "codec\t" << (osr::config.codec == osr::Codec::DNxHR ? "dnxhr" : "prores") << "\n";
   out << "quality\t"
       << (osr::config.quality == osr::Quality::Low ? "low"
@@ -1145,9 +1296,12 @@ static void save_session()
       node = capture_node_key(props);
       gst_structure_free(props);
     }
-    GstDevice* audio = i < osr::config.audio_sources.size() ? osr::config.audio_sources[i] : nullptr;
-    const std::string filename = i < osr::config.filenames.size() ? osr::config.filenames[i] : std::string{};
-    out << "device\t" << node << "\t" << audio_device_identity(audio) << "\t" << filename << "\n";
+    osr::SessionDeviceLine line;
+    line.node = node;
+    for (GstDevice* audio : audio_devices_of(i))
+      line.audio.push_back(audio_device_identity(audio));
+    line.filename = i < osr::config.filenames.size() ? osr::config.filenames[i] : std::string{};
+    out << osr::session_device_line(line) << "\n";
   }
 
   for (size_t j = 0; j < osr::config.jxs_cameras.size(); ++j)
@@ -1198,7 +1352,18 @@ static void load_session()
         continue;
       }
       osr::config.video_sources.push_back(video);
-      osr::config.audio_sources.push_back(find_audio_device_by_identity(f[2]));
+      // v1 wrote one identity and no '|', so the field parses as a one-element list and the same
+      // path restores both versions.
+      std::vector<GstDevice*> audio;
+      for (const std::string& identity : osr::split_audio_identities(f[2]))
+      {
+        GstDevice* device = find_audio_device_by_identity(identity);
+        if (device == nullptr)
+          logAppend(fmt::format("Session: audio device {} is not present - its track is not restored",
+                                identity));
+        audio.push_back(device);
+      }
+      osr::config.audio_sources.push_back(audio);
       osr::config.filenames.push_back(f[3].empty()
                                           ? fmt::format("cam{}", osr::config.filenames.size())
                                           : f[3]);
@@ -1318,6 +1483,7 @@ static void update_source_list()
   ++g_camera_set_generation;
 
   Fl::lock();
+  const int keep = osr::app.ui->browser_source_list->value();
   osr::app.ui->browser_source_list->clear();
   for (size_t i = 0; i < camera_count(); ++i) {
     // A network camera has no GstDevice and no device audio: its label and its audio
@@ -1327,16 +1493,28 @@ static void update_source_list()
     if (source_audio(i)) {
       if (is_jxs(i)) {
         audio_name = "302M in stream";
-      } else if (i < osr::config.audio_sources.size() && osr::config.audio_sources[i]) {
-        gchar* an = gst_device_get_display_name(osr::config.audio_sources[i]);
-        audio_name = an ? an : "(no audio)";
-        g_free(an);
+      } else {
+        // One line names every track, in order, so the operator can see which device is which.
+        std::string tracks;
+        for (GstDevice* device : audio_devices_of(i)) {
+          if (device == nullptr)
+            continue;
+          gchar* an = gst_device_get_display_name(device);
+          tracks += tracks.empty() ? "" : " + ";
+          tracks += an != nullptr ? an : "?";
+          g_free(an);
+        }
+        if (!tracks.empty())
+          audio_name = tracks;
       }
     }
     auto display_text = fmt::format("{} / {} -> {}",
                                     video_name, audio_name, osr::config.filenames[i]);
     osr::app.ui->browser_source_list->add(display_text.c_str());
   }
+  // Adding or dropping an audio track rewrites this list, so keep the operator's selection.
+  if (keep > 0 && keep <= osr::app.ui->browser_source_list->size())
+    osr::app.ui->browser_source_list->select(keep);
   Fl::unlock();
   Fl::awake();
 
@@ -2311,7 +2489,13 @@ void add_source_cb(Fl_Button*, void*)
   }
 
   osr::config.video_sources.push_back(osr::app.selected_video_device);
-  osr::config.audio_sources.push_back(osr::app.selected_audio_device);
+  // The source records slot 1 and, when the operator chose one, the optional second device. Each
+  // becomes its own track; nothing is summed on the way to disk.
+  std::vector<GstDevice*> audio;
+  for (GstDevice* device : {osr::app.selected_audio_device, osr::app.selected_audio_device_2})
+    if (device != nullptr && std::find(audio.begin(), audio.end(), device) == audio.end())
+      audio.push_back(device);
+  osr::config.audio_sources.push_back(audio);
   osr::config.filenames.push_back(std::string(filename));
 
   osr::app.ui->filename_input->value("");
@@ -2906,30 +3090,30 @@ static GstElement* build_capture_pipeline(size_t i)
         i);
     gst_structure_free(video_device_props);
 
-    if (source_audio(i)) {
-      auto audio_device_props =
-          gst_device_get_properties(osr::config.audio_sources[i]);
-      auto audio_props_string = gst_structure_to_string(audio_device_props);
-      logAppend(audio_props_string);
-      g_free(audio_props_string);
-      // audioconvert+audioresample: the IPC contract below is F32LE/48k/2ch, and a capture unit
-      // hands its audio over as S16LE - the converter is what makes the contract true of every
-      // device instead of only of the ones that happen to match it.
-      pipelineStr += fmt::format("{} ! audioconvert ! audioresample ! {} ! ",
-                                 audio_source_element(osr::config.audio_sources[i]),
-                                 make_audio_caps_string());
-      pipelineStr += fmt::format(
-          "queue max-size-time={} ! intersink name=intersink_a "
-          "producer-name=audio{}sink  ",
-          osr::config.max_buffer_time,
-          i);
-      gst_structure_free(audio_device_props);
-    } else if (i < osr::config.audio_sources.size() && osr::config.audio_sources[i]) {
-      logAppend(fmt::format(
-          "CAM {}: this audio device cannot be opened by a known source element - capturing "
-          "video only", i));
-    } else {
-      logAppend(fmt::format("CAM {}: no audio device selected - capturing video only", i));
+    // One branch per audio device: each is its own track in the file, never summed on the way to
+    // disk. A device no known element can open gets no branch, so no pipeline waits for it.
+    const std::vector<std::pair<size_t, std::string>> audio_branches = audio_branches_of(i);
+    for (const auto& [k, element] : audio_branches) {
+      GstStructure* audio_device_props = gst_device_get_properties(audio_devices_of(i)[k]);
+      if (audio_device_props != nullptr) {
+        gchar* audio_props_string = gst_structure_to_string(audio_device_props);
+        logAppend(audio_props_string);
+        g_free(audio_props_string);
+        gst_structure_free(audio_device_props);
+      }
+      // audioconvert+audioresample: the IPC contract is F32LE/48k/2ch, and a capture unit hands its
+      // audio over as S16LE - the converter is what makes the contract true of every device instead
+      // of only of the ones that happen to match it.
+      pipelineStr += osr::audio_producer_chain(i, k, element, make_audio_caps_string(),
+                                              osr::config.max_buffer_time);
+    }
+    if (audio_branches.empty()) {
+      if (audio_devices_of(i).empty())
+        logAppend(fmt::format("CAM {}: no audio device selected - capturing video only", i));
+      else
+        logAppend(fmt::format(
+            "CAM {}: no audio device of this source can be opened by a known source element - "
+            "capturing video only", i));
     }
   }
 
@@ -3227,13 +3411,15 @@ static void jxs_pad_added(GstElement* demux, GstPad* pad, gpointer user)
       if (caps) gst_caps_unref(caps);
       return;
     }
-    GstElement* isink = gst_bin_get_by_name(GST_BIN(pipeline), "intersink_a");
+    GstElement* isink = gst_bin_get_by_name(
+        GST_BIN(pipeline), osr::audio_intersink_name(i, 0).c_str());
     if (isink) {
       if (!gst_element_link(branch, isink))
         logAppend(fmt::format("CAM {}: cannot link the audio branch", i));
       gst_object_unref(isink);
     } else {
-      logAppend(fmt::format("CAM {}: no intersink_a to receive the audio", i));
+      logAppend(fmt::format("CAM {}: no {} to receive the audio", i,
+                            osr::audio_intersink_name(i, 0)));
     }
     GstPad* sinkpad = gst_element_get_static_pad(branch, "sink");
     if (sinkpad) {
@@ -3300,8 +3486,11 @@ static GstElement* build_jxs_capture_pipeline(size_t i)
   pipelineStr += "tsdemux name=demux ";
   pipelineStr += fmt::format(
       "intersink name=intersink_v producer-name=video{}sink ", i);
+  // JXS audio is the camera's own stream, so it is one branch and always track 0 - the same naming
+  // a device source uses, so the preview and record consumers index it the same way.
   if (source_audio(i))
-    pipelineStr += fmt::format("intersink name=intersink_a producer-name=audio{}sink ", i);
+    pipelineStr += fmt::format("intersink name={} producer-name={} ",
+                               osr::audio_intersink_name(i, 0), osr::audio_producer_name(i, 0));
 
   logAppend(pipelineStr);
   GstElement* pipeline = gst_parse_launch(pipelineStr.c_str(), &error);
@@ -3481,14 +3670,12 @@ static void build_preview_pipeline()
         "queue max-size-buffers=3 ! compositor. ",
         i, i);
 
-    if (source_audio(i)) {
-      pipelineStr += fmt::format(
-          "intersrc name=intersrc_a{} producer-name=audio{}sink ! {} ! queue max-size-time={} ! ",
-          i,
-          i,
-          make_audio_caps_string(),
-          osr::config.max_buffer_time);
-      pipelineStr += "mix. ";
+    // Every track of this source is summed into the preview mixer only: the file keeps them apart.
+    for (size_t k = 0; k < audio_track_count(i); ++k) {
+      pipelineStr += osr::audio_preview_branch(i, k, make_audio_caps_string(),
+                                              osr::config.max_buffer_time);
+      logAppend(fmt::format("CAM {}: preview audio track {}: {}", i, k,
+                            audio_track_label(i, k)));
     }
   }
 
@@ -3512,15 +3699,19 @@ static void build_preview_pipeline()
     gst_object_unref(intersrc_v);
     gst_object_unref(internal_appsrc_v);
 
-    if (source_audio(i)) {
-      GstElement* intersrc_a = gst_bin_get_by_name(
-          GST_BIN(pipeline), fmt::format("intersrc_a{}", i).c_str());
-      GstElement* internal_appsrc_a = gst_bin_get_by_name(
-          GST_BIN(intersrc_a), fmt::format("intersrc_a{}-appsrc", i).c_str());
-      g_object_set(internal_appsrc_a, "do-timestamp", FALSE, NULL);
-      g_object_set(internal_appsrc_a, "is-live", TRUE, NULL);
+    for (size_t k = 0; k < audio_track_count(i); ++k) {
+      const std::string intersrc_name = osr::audio_intersrc_name(i, k);
+      GstElement* intersrc_a = gst_bin_get_by_name(GST_BIN(pipeline), intersrc_name.c_str());
+      if (intersrc_a == nullptr)
+        continue;
+      GstElement* internal_appsrc_a =
+          gst_bin_get_by_name(GST_BIN(intersrc_a), fmt::format("{}-appsrc", intersrc_name).c_str());
+      if (internal_appsrc_a != nullptr) {
+        g_object_set(internal_appsrc_a, "do-timestamp", FALSE, NULL);
+        g_object_set(internal_appsrc_a, "is-live", TRUE, NULL);
+        gst_object_unref(internal_appsrc_a);
+      }
       gst_object_unref(intersrc_a);
-      gst_object_unref(internal_appsrc_a);
     }
 
     auto compositor = gst_bin_get_by_name(GST_BIN(pipeline), "compositor");
@@ -3605,22 +3796,13 @@ static GstElement* build_encode_pipeline(size_t i)
       osr::get_muxer_properties(osr::config.codec, osr::config.quality) + " ",
       segment_path(i));
 
-  if (source_audio(i)) {
-    pipelineStr += fmt::format(
-        "intersrc name=intersrc_a producer-name=audio{}sink ! {} ! ",
-        i,
-        make_audio_caps_string());
-
-    // Pin the PCM depth that reaches the muxer. audioconvert would otherwise leave the choice
-    // to the muxer, and mxfmux picks 32-bit from our F32LE source. S24LE is the conventional
-    // broadcast mezzanine depth and the most interoperable one for NLE ingest. The muxer accepts
-    // S16LE/S24LE/S32LE and writes back whichever depth it is handed, so this is a choice, not a
-    // constraint.
-    pipelineStr += fmt::format(
-        "queue max-size-time={} ! audioconvert ! audioresample ! "
-        "audio/x-raw,format=S24LE ! queue max-size-buffers=3 ! mux. ",
-        osr::config.max_buffer_time);
-  } else {
+  // One branch per audio device, each ending at its own muxer request pad: mxfmux's audio pad is
+  // bwf_audio_sink_%u, so N branches give N separate tracks in the one file.
+  for (size_t k = 0; k < audio_track_count(i); ++k) {
+    pipelineStr += osr::audio_record_branch(i, k, make_audio_caps_string(), kRecordPcmCaps,
+                                            osr::config.max_buffer_time);
+  }
+  if (audio_track_count(i) == 0) {
     // Video-only source: the muxer gets a single video pad. Both muxers this app uses handle
     // that - mxfmux writes a video-only MXF (measured on gst 1.28.6: 1920x1080 DNxHR, 3.0 s,
     // one video stream, valid container) and qtmux writes a video-only MOV.
@@ -3651,15 +3833,19 @@ static GstElement* build_encode_pipeline(size_t i)
   gst_object_unref(intersrc_v);
   gst_object_unref(internal_appsrc_v);
 
-  if (source_audio(i)) {
-    GstElement* intersrc_a = gst_bin_get_by_name(
-        GST_BIN(pipeline), "intersrc_a");
-    GstElement* internal_appsrc_a = gst_bin_get_by_name(
-        GST_BIN(intersrc_a), "intersrc_a-appsrc");
-    g_object_set(internal_appsrc_a, "do-timestamp", FALSE, NULL);
-    g_object_set(internal_appsrc_a, "is-live", TRUE, NULL);
+  for (size_t k = 0; k < audio_track_count(i); ++k) {
+    const std::string intersrc_name = osr::audio_intersrc_name(i, k);
+    GstElement* intersrc_a = gst_bin_get_by_name(GST_BIN(pipeline), intersrc_name.c_str());
+    if (intersrc_a == nullptr)
+      continue;
+    GstElement* internal_appsrc_a =
+        gst_bin_get_by_name(GST_BIN(intersrc_a), fmt::format("{}-appsrc", intersrc_name).c_str());
+    if (internal_appsrc_a != nullptr) {
+      g_object_set(internal_appsrc_a, "do-timestamp", FALSE, NULL);
+      g_object_set(internal_appsrc_a, "is-live", TRUE, NULL);
+      gst_object_unref(internal_appsrc_a);
+    }
     gst_object_unref(intersrc_a);
-    gst_object_unref(internal_appsrc_a);
   }
 
   GstElement* encoder_v = gst_bin_get_by_name(
