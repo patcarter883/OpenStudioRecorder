@@ -59,8 +59,10 @@ cmake -B "$BUILD_DIR" -S . \
 cmake --build "$BUILD_DIR" -j"$(nproc)"
 
 # A gate that passes with no tests is worse than no gate, so zero tests is a FAILURE here rather than a
-# silent success.
-if ! ctest --test-dir "$BUILD_DIR" -N 2>&1 | grep -qE '^\s*Test\s+#'; then
+# silent success. The listing is captured first: `ctest -N | grep -q` races, because grep exits on the
+# first match and ctest then dies of SIGPIPE under pipefail - a full test list read as empty.
+TEST_LIST="$(ctest --test-dir "$BUILD_DIR" -N 2>&1 || true)"
+if ! grep -qE '^\s*Test\s+#' <<<"$TEST_LIST"; then
   echo "error: this build has NO tests, so nothing was verified - refusing to pass the gate" >&2
   exit 3
 fi
