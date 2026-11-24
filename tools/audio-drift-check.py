@@ -20,29 +20,42 @@ mxfmux (on the capture box: ~/OpenStudioRecorder/build/vcpkg/gst-plugins).
 import argparse
 import csv
 import io
+import shlex
 import subprocess
 import sys
 
-VIDEO_CAPS = ("video/x-raw,format=YUY2,width=1920,height=1080,framerate=30000/1001,"
+VIDEO_CAPS = ("video/x-raw,format=YUY2,width=1920,height=1080,framerate=30/1,"
               "pixel-aspect-ratio=1/1,chroma-site=dv")
+IPC_CAPS = "audio/x-raw,format=F32LE,rate=48000,channels=2"
 AUDIO_CAPS = "audio/x-raw,format=S24LE,rate=48000,channels=2"
 
 
 def record(args: argparse.Namespace) -> int:
     if not args.audio:
         sys.exit("record: give at least one --audio source")
-    branches = [
-        f"{src} ! audioconvert ! audioresample ! {AUDIO_CAPS} ! queue ! mux."
-        for src in args.audio
-    ]
+    # The app's own chain: capture converted to the F32LE IPC contract, then to the S24LE depth the
+    # muxer is handed, one branch per device at its own request pad.
+    branches: list[str] = []
+    for src in args.audio:
+        branches += shlex.split(src)
+        branches += ["!", "audioconvert", "!", "audioresample", "!", IPC_CAPS, "!",
+                     "queue", "!", "audioconvert", "!", "audioresample", "!", AUDIO_CAPS, "!",
+                     "queue", "max-size-buffers=3", "!", "mux."]
+    if args.container == "mkv":
+        encoder = ["avenc_prores_ks", "name=encoder_v", "profile=3"]
+        muxer = ["matroskamux", "name=mux"]
+    else:
+        encoder = ["avenc_dnxhd", "name=encoder_v", "threads=auto", "profile=3"]
+        muxer = ["mxfmux", "name=mux", "component-depth=8"]
     pipeline = [
         "timeout", "--signal=INT", str(args.seconds),
         "gst-launch-1.0", "-e",
-        args.video, "!", VIDEO_CAPS,
-        "! timecodestamper auto-resync=false set=always source=rtc",
-        "! queue", "!", "mux.",
+        *shlex.split(args.video), "!", VIDEO_CAPS,
+        "!", "timecodestamper", "auto-resync=false", "set=always", "source=rtc",
+        "!", "queue", "!", "videoconvert", "!", *encoder, "!",
+        "queue", "max-size-buffers=3", "!", "mux.",
         *branches,
-        "mxfmux", "name=mux", "!", "filesink", f"location={args.out}",
+        *muxer, "!", "filesink", f"location={args.out}",
     ]
     print("+ " + " ".join(pipeline), flush=True)
     # SIGINT is gst-launch's clean stop: it sends EOS, so the muxer writes its footer and index.
@@ -121,6 +134,8 @@ def main() -> int:
     p_record = sub.add_parser("record", help="record a throwaway two-device take")
     p_record.add_argument("--seconds", type=int, default=1800)
     p_record.add_argument("--out", default="/tmp/osr-audio-drift.mxf")
+    p_record.add_argument("--container", choices=["mxf", "mkv"], default="mxf",
+                          help="mxf (DNxHR) or mkv (ProRes): the app's two record paths")
     p_record.add_argument("--video", default="v4l2src device=/dev/video0 do-timestamp=true")
     p_record.add_argument("--audio", action="append",
                           help="a GStreamer audio source string; repeat for each device")
