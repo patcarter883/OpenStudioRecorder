@@ -3655,7 +3655,9 @@ static void build_preview_pipeline()
             : "measured, tile built from the declaration"));
   }
 
-  pipelineStr += "compositor name=compositor  ! ";
+  // A source that never delivers must not hold preroll: without this the preview waits on a tile
+  // that will never arrive and a Stop on that pipeline blocks the UI thread.
+  pipelineStr += "compositor name=compositor ignore-inactive-pads=true  ! ";
   {
     std::string labels;
     for (size_t i = 0; i < camera_count(); ++i)
@@ -3677,7 +3679,7 @@ static void build_preview_pipeline()
   }
   if (any_audio)
     pipelineStr +=
-        "audiomixer name=mix ! audioconvert ! queue max-size-buffers=3 ! "
+        "audiomixer name=mix ignore-inactive-pads=true ! audioconvert ! queue max-size-buffers=3 ! "
         "autoaudiosink  ";
 
   for (size_t i = 0; i < camera_count(); ++i) {
