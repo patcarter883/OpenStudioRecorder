@@ -1103,9 +1103,8 @@ bool jc_controls_post(const char *base_url, const char *json_body,
 	return true;
 }
 
-bool jc_node_set_destination(const char *base_url, const char *dest,
-			     const char *port, char *resp, size_t cap,
-			     char *err, size_t errcap)
+bool jc_node_configure_stream(const char *base_url, const jc_stream_cfg_t *cfg,
+			      char *resp, size_t cap, char *err, size_t errcap)
 {
 	if (err && errcap)
 		err[0] = 0;
@@ -1113,6 +1112,7 @@ bool jc_node_set_destination(const char *base_url, const char *dest,
 		snprintf(err, errcap, "no control API URL");
 		return false;
 	}
+	const char *dest = cfg ? cfg->dest : NULL;
 	if (!dest || !*dest) {
 		snprintf(err, errcap, "no destination address");
 		return false;
@@ -1125,22 +1125,42 @@ bool jc_node_set_destination(const char *base_url, const char *dest,
 	 * the port always goes embedded. Callers pass a bare host (this recorder
 	 * and the OBS plugin both derive it); a pre-built host:port/udp:// URL is
 	 * passed through untouched. */
+	const char *port = cfg ? cfg->port : NULL;
 	bool dest_has_port = strchr(dest, ':') != NULL;
 	const char *use_port = (port && *port) ? port : "5000";
-	char body[512];
+
+	/* Stream shape. Empty string = leave unchanged, which is the node's own
+	 * convention for these keys; only a restart-required change is sent, and
+	 * all of them travel together so the node restarts once. */
+	char bpp_s[12] = {0};
+	char fps_s[12] = {0};
+	char audio_s[4] = {0};
+	const char *res_s = (cfg && cfg->resolution) ? cfg->resolution : "";
+	if (cfg && cfg->bpp > 0)
+		snprintf(bpp_s, sizeof bpp_s, "%d", cfg->bpp);
+	if (cfg && cfg->fps > 0)
+		snprintf(fps_s, sizeof fps_s, "%d", cfg->fps);
+	if (cfg && cfg->audio >= 0)
+		snprintf(audio_s, sizeof audio_s, "%d", cfg->audio ? 1 : 0);
+
+	char body[768];
 	if (dest_has_port)
 		snprintf(body, sizeof body,
 			 "{\"JXS_DEST\":\"%s\",\"JXS_PORT\":\"%s\","
 			 "\"JXS_THREADS\":\"\",\"JXS_SLICE_HEIGHT\":\"\","
-			 "\"JXS_CAM_BUFFERS\":\"\",\"JXS_IFACE\":\"\"}",
-			 dest, use_port);
+			 "\"JXS_CAM_BUFFERS\":\"\",\"JXS_IFACE\":\"\","
+			 "\"JXS_BPP\":\"%s\",\"JXS_RESOLUTION\":\"%s\","
+			 "\"JXS_FPS\":\"%s\",\"JXS_AUDIO\":\"%s\"}",
+			 dest, use_port, bpp_s, res_s, fps_s, audio_s);
 	else
 		snprintf(body, sizeof body,
 			 "{\"JXS_DEST\":\"%s:%s\",\"JXS_PORT\":\"%s\","
 			 "\"JXS_THREADS\":\"\",\"JXS_SLICE_HEIGHT\":\"\","
-			 "\"JXS_CAM_BUFFERS\":\"\",\"JXS_IFACE\":\"\"}",
-			 dest, use_port, use_port);
-int st = jc_http_post_json(base_url, "/api/config", body, resp, cap, NULL,
+			 "\"JXS_CAM_BUFFERS\":\"\",\"JXS_IFACE\":\"\","
+			 "\"JXS_BPP\":\"%s\",\"JXS_RESOLUTION\":\"%s\","
+			 "\"JXS_FPS\":\"%s\",\"JXS_AUDIO\":\"%s\"}",
+			 dest, use_port, use_port, bpp_s, res_s, fps_s, audio_s);
+	int st = jc_http_post_json(base_url, "/api/config", body, resp, cap, NULL,
 				   err, errcap);
 	if (st < 0)
 		return false;
@@ -1149,6 +1169,17 @@ int st = jc_http_post_json(base_url, "/api/config", body, resp, cap, NULL,
 		return false;
 	}
 	return true;
+}
+
+/* Destination only - the common case, kept so existing callers read the same. */
+bool jc_node_set_destination(const char *base_url, const char *dest,
+			     const char *port, char *resp, size_t cap,
+			     char *err, size_t errcap)
+{
+	jc_stream_cfg_t cfg = {0};
+	cfg.dest = dest;
+	cfg.port = port;
+	return jc_node_configure_stream(base_url, &cfg, resp, cap, err, errcap);
 }
 
 /* ------------------------------------------------------------------ */
