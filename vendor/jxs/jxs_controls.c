@@ -1179,6 +1179,9 @@ bool jc_node_set_destination(const char *base_url, const char *dest,
 	jc_stream_cfg_t cfg = {0};
 	cfg.dest = dest;
 	cfg.port = port;
+	/* Zero is "off", not "unchanged" (the sentinel is -1): leaving this at 0 made every steer
+	 * disable the camera's audio, which is silent and looked like a node fault. */
+	cfg.audio = -1;
 	return jc_node_configure_stream(base_url, &cfg, resp, cap, err, errcap);
 }
 

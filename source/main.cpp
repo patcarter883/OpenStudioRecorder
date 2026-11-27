@@ -1839,8 +1839,15 @@ static void jxs_add_camera_cb(Fl_Button*, void*)
       logAppend(fmt::format(
           "JXS camera {}: could not determine this host's address toward it - "
           "set its destination in the Controls pane instead.", cam.host));
-    } else if (jc_node_set_destination(url.c_str(), dest.c_str(), port_str.c_str(),
-                                       resp, sizeof resp, err, sizeof err)) {
+    } else if ([&] {
+                 jc_stream_cfg_t cfg = {0};
+                 cfg.dest = dest.c_str();
+                 cfg.port = port_str.c_str();
+                 // The recorder owns this camera's audio intent: assert it with the destination, so a
+                 // camera whose audio was left off (or reset) comes back with the take's setting.
+                 cfg.audio = cam.audio ? 1 : 0;
+                 return jc_node_configure_stream(url.c_str(), &cfg, resp, sizeof resp, err, sizeof err);
+               }()) {
       logAppend(fmt::format("JXS camera {} steered to {}{} (its stream restarts)",
                             cam.host, dest,
                             multicast ? "" : fmt::format(":{}", cam.port)));
