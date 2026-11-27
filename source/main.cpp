@@ -3681,6 +3681,11 @@ static void build_preview_pipeline()
     pipelineStr +=
         "audiomixer name=mix ignore-inactive-pads=true ! audioconvert ! queue max-size-buffers=3 ! "
         "autoaudiosink  ";
+    // An aggregator with no live input never prerolls, and that holds the WHOLE preview in PAUSED:
+    // the video sink waits for PLAYING while this mixer waits for a first buffer, so no window ever
+    // appears and the UI looks wedged. A silent input keeps the mixer live whatever the cameras do.
+    pipelineStr += fmt::format(
+        "audiotestsrc is-live=true wave=silence ! audioconvert ! {} ! mix. ", make_audio_caps_string());
 
   for (size_t i = 0; i < camera_count(); ++i) {
     // A tile must reach the compositor in the range the compositor's output declares. A camera
@@ -3746,6 +3751,14 @@ static void build_preview_pipeline()
     }
   }
 
+  // The same trap on the video side: a compositor with no live pad never prerolls either. This
+  // transparent filler keeps it live; camera tiles draw over it as they arrive. It is appended last so
+  // it takes pad N, leaving sink_0..sink_{N-1} as the camera tiles the loop below addresses by index.
+  pipelineStr += fmt::format(
+      "videotestsrc is-live=true pattern=black name=preview_filler ! "
+      "video/x-raw,format=YUY2,width=16,height=16,framerate={}/1 ! compositor. ",
+      osr::config.v_framerate);
+
   auto pipeline = gst_parse_launch(pipelineStr.c_str(), &error);
   logAppend(pipelineStr);
 
@@ -3808,6 +3821,18 @@ static void build_preview_pipeline()
       col = 0;
       row++;
     }
+  }
+
+  // The filler pad is there to keep the compositor live, not to be seen: transparent, behind the tiles.
+  {
+    GstElement* compositor = gst_bin_get_by_name(GST_BIN(pipeline), "compositor");
+    GstPad* filler_pad =
+        gst_element_get_static_pad(compositor, fmt::format("sink_{}", camera_count()).c_str());
+    if (filler_pad != nullptr) {
+      g_object_set(filler_pad, "alpha", 0.0, "zorder", 0u, NULL);
+      gst_object_unref(filler_pad);
+    }
+    gst_object_unref(compositor);
   }
 
   if (error) {
