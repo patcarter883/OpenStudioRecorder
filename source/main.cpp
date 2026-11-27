@@ -4139,7 +4139,22 @@ static void camera_thread(size_t i)
     configure_pipeline(capture, osr::config.capture_latency);
     capture_bus = gst_element_get_bus(capture);
     if (gst_element_set_state(capture, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
-      append_note(i, "capture pipeline refused to go to PLAYING");
+      // Say WHY: "refused to go to PLAYING" alone cannot tell a busy device from bad caps, and the
+      // library's own words are on the bus.
+      std::string why;
+      GstMessage* failure_msg =
+          gst_bus_timed_pop_filtered(capture_bus, 500 * GST_MSECOND, GST_MESSAGE_ERROR);
+      if (failure_msg != nullptr) {
+        GError* gerror = nullptr;
+        gchar* debug_info = nullptr;
+        gst_message_parse_error(failure_msg, &gerror, &debug_info);
+        why = fmt::format(": {}{}", gerror != nullptr ? gerror->message : "unknown",
+                          gst_error_reason(debug_info));
+        g_clear_error(&gerror);
+        g_free(debug_info);
+        gst_message_unref(failure_msg);
+      }
+      append_note(i, "capture pipeline refused to go to PLAYING" + why);
       return false;
     }
 
