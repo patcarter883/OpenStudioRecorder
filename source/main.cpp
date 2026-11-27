@@ -3856,6 +3856,19 @@ static std::string segment_path(size_t i)
 {
   const int seg = osr::app.source[i].segment.load();
   std::string base = osr::config.filenames[i];
+  // A name with no directory means "the process's working directory", which for the service is the
+  // application's own folder - so a take would scatter its cameras across two trees, the ones with a
+  // path in the folder the operator meant and the ones without into the program directory. Follow the
+  // first source's directory instead; only when no source names one does the working directory stand.
+  if (base.find_first_of("/\\") == std::string::npos) {
+    for (const std::string& named : osr::config.filenames) {
+      const auto slash = named.find_last_of("/\\");
+      if (slash != std::string::npos) {
+        base = named.substr(0, slash + 1) + base;
+        break;
+      }
+    }
+  }
   if (seg > 1)
     base += fmt::format("_seg{}", seg);
   // A JXS camera's own mode decides the container, not the take's codec: passthrough
