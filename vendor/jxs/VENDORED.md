@@ -51,5 +51,10 @@ shape: bpp, resolution, fps, audio). Guarded by `test/vendored_jxs_hash.cmake` f
 this change on - these two were vendored but NOT guarded before, which is exactly
 how a vendored module drifts.
 
-    db97604b97732a1972d7ff79f0b48bff5c039810a53f0b9aea579ba869a57c91  jxs_controls.c
+    d6d61509376ee95158cb3155b5a36993cb200cf2a5c2864cf298aa216f408c8a  jxs_controls.c
     e961623b7642c88c2a396fdc3d454892be94427bc555afe60bef53d59edd661a  jxs_controls.h
+
+`jc_node_set_destination()` carries one local change the plugin does not have, because the
+stream-shape payload is the recorder's own extension: it left `audio` at zero, and 0 means OFF
+rather than unchanged (the sentinel is -1), so every steer disabled the camera's audio. The
+plugin's copy never sends `JXS_AUDIO` at all and is unaffected.
