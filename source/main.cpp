@@ -4166,6 +4166,7 @@ static void camera_thread(size_t i)
     return true;
   };
 
+  segment_started = gst_util_get_timestamp();
   running = build_and_start();
   if (running && osr::app.recording.load()) {
     open_segment_record(i, "");
@@ -4177,8 +4178,10 @@ static void camera_thread(size_t i)
   while (osr::app.run.load() && !osr::app.stop_requested.load()) {
     if (!running) {
       // ---- rebuild path -------------------------------------------------
-      if (!osr::app.recording.load())
-        return;  // preview-only: nothing to rebuild
+      if (!osr::app.recording.load()) {
+        teardown();  // release the device: a failed producer must not keep it open
+        return;      // preview-only: nothing to rebuild
+      }
       if (gst_util_get_timestamp() - segment_started > kHealthySegmentTime)
         fail_streak = 0;  // the last segment ran healthily; treat this as a new problem
       ++fail_streak;
@@ -4187,6 +4190,7 @@ static void camera_thread(size_t i)
         append_note(i, fmt::format(
             "giving up after {} attempts - this camera is no longer recording. The other "
             "cameras are unaffected.", osr::config.restart_max_attempts));
+        teardown();  // a camera that gives up must not leave its pipeline holding the device
         return;
       }
       GstClockTime backoff = osr::config.restart_backoff_min;
@@ -4204,10 +4208,13 @@ static void camera_thread(size_t i)
       while (osr::app.run.load() && !osr::app.stop_requested.load()
              && gst_util_get_timestamp() < wake)
         g_usleep(50 * 1000);
-      if (!osr::app.run.load() || osr::app.stop_requested.load())
+      if (!osr::app.run.load() || osr::app.stop_requested.load()) {
+        teardown();
         return;
+      }
 
       osr::app.source[i].segment.fetch_add(1);
+      segment_started = gst_util_get_timestamp();  // anchor the healthy test to THIS attempt
       running = build_and_start();
       if (running) {
         osr::app.source[i].restarts.fetch_add(1);
