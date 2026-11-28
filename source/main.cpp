@@ -1985,10 +1985,24 @@ static void jxs_controls_apply_cb(Fl_Button*, void*)
       val = fmt::format("{}", static_cast<double>(
                                   static_cast<Fl_Value_Slider*>(row.w)->value()));
     } else {
-      // Array controls travel as the camera's own canonical token string.
+      // Array controls must travel as a JSON ARRAY of numbers. The node's control handler accepts
+      // only Boolean, Number or JSONArray and refuses anything else as "needs a boolean or numeric
+      // value", so the camera's canonical token string - quoted - was rejected outright, which is
+      // what a tone curve came back as.
       char canon[JC_TEXT_MAX];
       jc_canon_tokens(static_cast<Fl_Input*>(row.w)->value(), canon, sizeof canon);
-      val = fmt::format("\"{}\"", canon);
+      std::string items;
+      for (const char* p = canon; *p != '\0';) {
+        char* end = nullptr;
+        const double number = std::strtod(p, &end);
+        if (end == p) {
+          ++p;
+          continue;
+        }
+        items += fmt::format("{}{}", items.empty() ? "" : ", ", number);
+        p = end;
+      }
+      val = fmt::format("[{}]", items);
     }
     body += fmt::format("{}\"{}\": {}", first ? "" : ", ", row.name, val);
     first = false;
