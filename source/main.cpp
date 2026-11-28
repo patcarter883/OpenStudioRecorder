@@ -918,12 +918,48 @@ static void build_audio_device_widgets(UserInterface* ui)
   ui->main_window->add(drop);
 }
 
+// A card PipeWire exposes as its SPLIT inputs (HiFi Mic 1 / Mic 2) also exposes the raw interleaved
+// PCM as `alsa_input.hw_<card>_N`. Both are the same hardware, but the raw node records every input
+// onto the channels of one track, which is not the input the operator is choosing - and offering it
+// beside the split views means the wrong one gets picked. Where a card offers split views, the
+// interleaved node is the one to leave out.
+static bool is_interleaved_zero_mixer(GstStructure* props)
+{
+  const gchar* node = gst_structure_get_string(props, "node.name");
+  return node != nullptr && g_str_has_prefix(node, "alsa_input.hw_");
+}
+
+static std::vector<GstDevice*> drop_interleaved_when_split(const std::vector<GstDevice*>& devices)
+{
+  std::set<std::string> cards_with_split;
+  for (GstDevice* device : devices) {
+    GstStructure* props = gst_device_get_properties(device);
+    if (props == nullptr)
+      continue;
+    if (!is_interleaved_zero_mixer(props))
+      cards_with_split.insert(alsa_card_key(props));
+    gst_structure_free(props);
+  }
+  std::vector<GstDevice*> kept;
+  for (GstDevice* device : devices) {
+    GstStructure* props = gst_device_get_properties(device);
+    const bool interleaved = props != nullptr && is_interleaved_zero_mixer(props);
+    const bool card_has_split = props != nullptr && cards_with_split.count(alsa_card_key(props)) > 0;
+    if (props != nullptr)
+      gst_structure_free(props);
+    if (!(interleaved && card_has_split))
+      kept.push_back(device);
+  }
+  return kept;
+}
+
 static void refresh_audio_sources()
 {
   auto device_list = gst_device_monitor_get_devices(osr::app.audio_monitor);
   // Audio prefers the PipeWire node: it is named (a serial does not survive a restart), it works
   // while another consumer holds the card, and the ALSA device it sits on is the duplicate.
-  const std::vector<GstDevice*> devices = dedupe_devices(device_list, alsa_card_key, true);
+  const std::vector<GstDevice*> devices =
+      drop_interleaved_when_split(dedupe_devices(device_list, alsa_card_key, true));
 
   std::string offered;
   for (GstDevice* device : devices)
