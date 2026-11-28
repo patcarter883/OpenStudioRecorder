@@ -107,11 +107,20 @@ inline std::string audio_intersrc_name(size_t i, size_t k)
 
 // The capture branch of one audio device: the device's own source element converted to the IPC
 // contract, then out over its own intersink. N=1 is today's chain with an indexed name.
+//
+// This queue is the boundary between the device and the inter hop, and it is LEAKY DOWNSTREAM on
+// purpose. If the consumer side (the mux, or the preview mixer) runs slower than the device, a
+// blocking queue here back-pressures the capture pipeline and takes the video leg down with it - a
+// whole take stalls because one audio branch is late. Leaking drops the oldest audio at this
+// boundary instead, so the camera keeps delivering: one track loses buffers (visible as a short
+// track in the sidecar) rather than the take ending. A device whose clock does not follow the
+// pipeline is exactly the case that would otherwise block here forever.
 inline std::string audio_producer_chain(size_t i, size_t k, const std::string& element,
                                         const std::string& ipc_caps, uint64_t max_buffer_time)
 {
   return element + " ! audioconvert ! audioresample ! " + ipc_caps +
-         " ! queue max-size-time=" + std::to_string(max_buffer_time) + " ! intersink name=" +
+         " ! queue leaky=downstream max-size-time=" + std::to_string(max_buffer_time) +
+         " ! intersink name=" +
          audio_intersink_name(i, k) + " producer-name=" + audio_producer_name(i, k) + "  ";
 }
 
