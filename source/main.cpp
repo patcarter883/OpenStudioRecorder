@@ -3724,7 +3724,12 @@ static void build_preview_pipeline()
   // The compositor output is limited: every tile below either arrives limited already or is
   // converted into it, so this declaration is true of the samples, not just of the intent.
   pipelineStr += make_video_caps_string(ColorRange::Limited);
-  pipelineStr += " ! videoconvert ! queue max-size-buffers=3 ! autovideosink ";
+  // Preview queues LEAK: the display is the one consumer that can be arbitrarily slow (over RDP under
+  // a virtual compositor especially), and a blocking queue here back-pressures through the inter hop
+  // into the capture pipeline and stalls the camera itself. A preview may drop frames; a camera must
+  // not. The record path is deliberately NOT leaky: silently losing recorded frames is worse than a
+  // visible stall, and there the accounting already reports it.
+  pipelineStr += " ! videoconvert ! queue leaky=downstream max-size-buffers=3 ! autovideosink ";
 
   // The audio half of the preview exists only when at least one source has audio. An audiomixer
   // with no inputs never produces a buffer, so adding it unconditionally would leave a video-only
@@ -3736,8 +3741,8 @@ static void build_preview_pipeline()
   }
   if (any_audio)
     pipelineStr +=
-        "audiomixer name=mix ignore-inactive-pads=true ! audioconvert ! queue max-size-buffers=3 ! "
-        "autoaudiosink  ";
+        "audiomixer name=mix ignore-inactive-pads=true ! audioconvert ! "
+        "queue leaky=downstream max-size-buffers=3 ! autoaudiosink  ";
     // An aggregator with no live input never prerolls, and that holds the WHOLE preview in PAUSED:
     // the video sink waits for PLAYING while this mixer waits for a first buffer, so no window ever
     // appears and the UI looks wedged. A silent input keeps the mixer live whatever the cameras do.
@@ -3789,14 +3794,14 @@ static void build_preview_pipeline()
               ? "osrrange mode=full-to-limited, declaring it in limited range"
               : std::string("no conversion element")));
     }
-    pipelineStr += fmt::format("queue max-size-time={} ! ", osr::config.max_buffer_time);
+    pipelineStr += fmt::format("queue leaky=downstream max-size-time={} ! ", osr::config.max_buffer_time);
     // Per-tile health indicator. health_tick_cb() rewrites text/color from the real frame
     // counters twice a second: green = this camera's chain is moving frames, red = it is not.
     pipelineStr += fmt::format(
         "timeoverlay time-mode=time-code ! "
         "textoverlay name=health{} text=\"CAM {}\" valignment=top halignment=right "
         "xpad=14 ypad=12 font-desc=\"Sans Bold 20\" shaded-background=true ! "
-        "queue max-size-buffers=3 ! compositor. ",
+        "queue leaky=downstream max-size-buffers=3 ! compositor. ",
         i, i);
 
     // Every track of this source is summed into the preview mixer only: the file keeps them apart.
