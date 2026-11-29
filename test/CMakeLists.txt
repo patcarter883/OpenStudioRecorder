@@ -14,11 +14,16 @@ include(Catch)
 add_executable(OpenStudioRecorder_test
     source/OpenStudioRecorder_test.cpp
     source/jxs_range_declaration_test.cpp
-    source/audio_routing_test.cpp)
+    source/audio_routing_test.cpp
+    source/pipeline_reuse_test.cpp)
 target_link_libraries(
     OpenStudioRecorder_test PRIVATE
     OpenStudioRecorder_lib
     Catch2::Catch2WithMain
+    # The lifecycle tests build real GStreamer pipelines (no device, no muxer): the lib links
+    # GStreamer PRIVATE, so the include dirs and symbols have to be named here too.
+    PkgConfig::gstreamer
+    PkgConfig::gstreamer-app
 )
 target_compile_features(OpenStudioRecorder_test PRIVATE cxx_std_20)
 

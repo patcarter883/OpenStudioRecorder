@@ -53,6 +53,7 @@
 #include "jxs_discovery.h"
 #include "range_declaration.h"  // ColorRange + the unit/encoded mapping (shared with the test)
 #include "audio_routing.h"      // session audio field + the per-device branch names (shared with the test)
+#include "gst_lifecycle.h"      // shutdown-and-release, shared with the test that forces a rebuild
 // The recorder's glue onto the VENDORED JPEG XS demux (vendor/jxs/jxs_ts.c). Plain C, and its
 // header carries its own extern "C" guard, so it needs no wrapper here - like jxs_controls.h, which
 // self-guards too.
@@ -4176,21 +4177,7 @@ static std::string gst_error_reason(const gchar* debug_info)
   return debug_info != nullptr ? fmt::format(" ({})", debug_info) : std::string{};
 }
 
-// Setting a pipeline to NULL is asynchronous, and unreffing straight away lets the next pipeline of
-// the same shape start before this one has released anything. The inter plugin then refuses the
-// producer name it is asked to register again -
-//   "Failed to prepare: An active producer already exists with name audio0_0sink"
-// - the ALSA device is still held, and a camera that fails once can never come back: it retries 1/6 ..
-// 6/6 and dies. Wait for the transition (bounded) before releasing.
-static void shutdown_and_release(GstElement*& element)
-{
-  if (element == nullptr)
-    return;
-  gst_element_set_state(element, GST_STATE_NULL);
-  gst_element_get_state(element, nullptr, nullptr, 2 * GST_SECOND);
-  gst_object_unref(element);
-  element = nullptr;
-}
+static void shutdown_and_release(GstElement*& element) { osr_shutdown_and_release(element); }
 
 static void camera_thread(size_t i)
 {
