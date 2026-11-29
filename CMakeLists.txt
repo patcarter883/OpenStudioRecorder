@@ -43,6 +43,8 @@ find_package(FLTK CONFIG REQUIRED)
 add_library(
     OpenStudioRecorder_lib OBJECT
     source/lib.cpp
+    # The take's file names, in the lib so the gate can pin them without a camera or a pipeline.
+    source/naming.cpp
 )
 
 target_include_directories(
