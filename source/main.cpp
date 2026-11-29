@@ -4176,6 +4176,22 @@ static std::string gst_error_reason(const gchar* debug_info)
   return debug_info != nullptr ? fmt::format(" ({})", debug_info) : std::string{};
 }
 
+// Setting a pipeline to NULL is asynchronous, and unreffing straight away lets the next pipeline of
+// the same shape start before this one has released anything. The inter plugin then refuses the
+// producer name it is asked to register again -
+//   "Failed to prepare: An active producer already exists with name audio0_0sink"
+// - the ALSA device is still held, and a camera that fails once can never come back: it retries 1/6 ..
+// 6/6 and dies. Wait for the transition (bounded) before releasing.
+static void shutdown_and_release(GstElement*& element)
+{
+  if (element == nullptr)
+    return;
+  gst_element_set_state(element, GST_STATE_NULL);
+  gst_element_get_state(element, nullptr, nullptr, 2 * GST_SECOND);
+  gst_object_unref(element);
+  element = nullptr;
+}
+
 static void camera_thread(size_t i)
 {
   GstElement* capture = nullptr;
@@ -4191,8 +4207,8 @@ static void camera_thread(size_t i)
   {
     if (capture_bus) { gst_object_unref(capture_bus); capture_bus = nullptr; }
     if (encode_bus) { gst_object_unref(encode_bus); encode_bus = nullptr; }
-    if (capture) { gst_element_set_state(capture, GST_STATE_NULL); gst_object_unref(capture); capture = nullptr; }
-    if (encode) { gst_element_set_state(encode, GST_STATE_NULL); gst_object_unref(encode); encode = nullptr; }
+    shutdown_and_release(capture);
+    shutdown_and_release(encode);
     encode_eos.store(false);
     osr::app.source[i].recording.store(false);
     running = false;
@@ -4456,6 +4472,7 @@ static void preview_thread_fn()
     gst_message_unref(msg);
   }
   gst_element_set_state(osr::app.preview_pipeline, GST_STATE_NULL);
+  gst_element_get_state(osr::app.preview_pipeline, nullptr, nullptr, 2 * GST_SECOND);
   gst_object_unref(bus);
   // A preview pipeline that has ENDED is spent: its appsrcs have already seen EOS, so setting it to
   // PLAYING again replays a dead pipeline and the window freezes on its last frame - which is what
@@ -4499,9 +4516,7 @@ static bool start_preview()
       logAppend("Preview: the camera set changed - Stop Preview, then Start again, to include it.");
     else
     {
-      gst_element_set_state(osr::app.preview_pipeline, GST_STATE_NULL);
-      gst_object_unref(osr::app.preview_pipeline);
-      osr::app.preview_pipeline = nullptr;
+      shutdown_and_release(osr::app.preview_pipeline);
       logAppend("Preview: tiles rebuilt for the new camera set.");
     }
   }
