@@ -36,6 +36,7 @@
 #include "main.h"
 #include "naming.h"        // the take's "<root>-<label>-<NNN>" file names
 #include "session_conf.h"  // session.conf's versions, root and per-source labels
+#include "control_server.h"  // the localhost control API: 127.0.0.1 only, the same actions as the buttons
 
 #include <gst/net/gstnet.h>
 #include <gst/video/video.h>  // GstVideoInfo, for the match tap's decoded YUY2 geometry; and
@@ -5079,6 +5080,243 @@ static void cam_state_poll_cb(void*)
   Fl::repeat_timeout(0.5, cam_state_poll_cb, nullptr);
 }
 
+// ---- the control API's view of this process ---------------------------------------------------
+//
+// The other side of the seam in control_backend.h. Reading is free: a status call only reads atomics
+// a camera thread already publishes. Acting is not, because stopping a camera waits for its muxer to
+// write a footer - so every action is handed to the same worker the buttons use and the request
+// returns "accepted". Widgets are still only touched on the UI thread, through Fl::awake.
+
+// The per-camera worker cam_control_dispatch keeps: an action that has not finished cannot be
+// overtaken, so a second request for the same camera is refused instead of queued behind a thread
+// that is already leaving.
+static bool camera_action_busy(size_t i)
+{
+  return i < osr::App::kMaxSources && g_camera_control[i].valid()
+         && g_camera_control[i].wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+}
+
+// A session change runs on its own thread for the same reason the Record button does: it can wait
+// for the preview thread, which takes the FLTK lock on its way out.
+static std::future<void> g_session_control;
+
+static bool session_action_busy()
+{
+  return g_session_control.valid()
+         && g_session_control.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+}
+
+// Put the panel back in step after the API - rather than a click - started or stopped a session.
+static void sync_session_buttons(void*)
+{
+  const bool recording = osr::app.recording.load();
+  const bool active = osr::app.session_active.load();
+  Fl::lock();
+  osr::app.ui->btn_record->label(recording ? "Stop Recording" : "Start Recording");
+  osr::app.ui->btn_record->activate();
+  if (recording)
+    osr::app.ui->btn_record->deactivate();  // one transition at a time, as the button itself does
+  osr::app.ui->btn_preview->label(active ? "Stop Preview" : "Start Preview");
+  osr::app.ui->btn_preview->activate();
+  if (active)
+    osr::app.ui->btn_preview->deactivate();
+  Fl::unlock();
+  Fl::awake();
+}
+
+class AppControlBackend final : public osr::control::Backend
+{
+ public:
+  osr::control::RecorderStatus status() override
+  {
+    std::lock_guard<std::mutex> sample_lock(sample_mutex_);
+
+    osr::control::RecorderStatus out;
+    out.session = osr::app.recording.load() ? "recording"
+                  : osr::app.session_active.load() ? "preview"
+                                                   : "idle";
+    out.root = osr::config.root;
+
+    const size_t n = std::min(camera_count(), osr::App::kMaxSources);
+    const gint64 now_us = g_get_monotonic_time();
+    const double elapsed_s = last_sample_us_ == 0 ? 0.0 : (now_us - last_sample_us_) / 1e6;
+    for (size_t i = 0; i < n; ++i) {
+      osr::control::CameraSnapshot cam;
+      cam.index = i;
+      cam.label = i < osr::config.labels.size() && !osr::config.labels[i].empty()
+                      ? osr::config.labels[i]
+                      : fmt::format("cam{}", i);
+      cam.state = osr::camera_state_name(osr::app.source[i].state.load());
+      cam.frames = osr::app.source_frame_counts[i].load(std::memory_order_relaxed);
+      cam.drops = osr::app.source_drop_estimates[i].load(std::memory_order_relaxed);
+      {
+        std::lock_guard<std::mutex> lock(osr::app.source[i].file_mutex);
+        // Only the file of the segment this camera is on now: a stopped camera's last file is a
+        // closed take segment, not where it is writing.
+        if (osr::app.source[i].file_segment == osr::app.source[i].segment.load())
+          cam.file = osr::app.source[i].file;
+      }
+      {
+        std::lock_guard<std::mutex> lock(osr::app.notes_mutex);
+        const auto& notes = osr::app.source_notes[i];
+        for (auto it = notes.rbegin(); it != notes.rend(); ++it) {
+          if (it->find("WARN") != std::string::npos || it->find("Error") != std::string::npos
+              || it->find("gave up") != std::string::npos
+              || it->find("failed") != std::string::npos) {
+            cam.error = *it;
+            break;
+          }
+        }
+      }
+      // The frame counter is cumulative for the whole run, so a rate only exists as a difference
+      // between two calls: the first status after a start reports 0 fps, the next one a real rate.
+      if (elapsed_s > 0.0) {
+        const int64_t delta = static_cast<int64_t>(cam.frames) - static_cast<int64_t>(last_frames_[i]);
+        cam.fps = delta > 0 ? delta / elapsed_s : 0.0;
+        last_fps_[i] = cam.fps;
+      } else {
+        cam.fps = last_fps_[i];
+      }
+      last_frames_[i] = cam.frames;
+
+      out.cameras.push_back(std::move(cam));
+    }
+    last_sample_us_ = now_us;
+    return out;
+  }
+
+  bool camera_start(size_t i, std::string& reason) override
+  {
+    if (!camera_slot(i)) {
+      reason = fmt::format("no camera {}", i);
+      return false;
+    }
+    if (!osr::app.session_active.load()) {
+      reason = "no session is running";
+      return false;
+    }
+    const int state = osr::app.source[i].state.load();
+    if (!osr::camera_can_start(state)) {
+      reason = fmt::format("camera {} is {}", i, osr::camera_state_name(state));
+      return false;
+    }
+    if (camera_action_busy(i)) {
+      reason = fmt::format("camera {} has an action still finishing", i);
+      return false;
+    }
+    cam_control_dispatch(i, CamAction::Start);
+    return true;
+  }
+
+  bool camera_stop(size_t i, std::string& reason) override
+  {
+    if (!camera_slot(i)) {
+      reason = fmt::format("no camera {}", i);
+      return false;
+    }
+    const int state = osr::app.source[i].state.load();
+    if (!osr::camera_is_active(state)) {
+      reason = fmt::format("camera {} is {}", i, osr::camera_state_name(state));
+      return false;
+    }
+    if (camera_action_busy(i)) {
+      reason = fmt::format("camera {} has an action still finishing", i);
+      return false;
+    }
+    cam_control_dispatch(i, CamAction::Stop);
+    return true;
+  }
+
+  bool camera_restart(size_t i, std::string& reason) override
+  {
+    if (!camera_slot(i)) {
+      reason = fmt::format("no camera {}", i);
+      return false;
+    }
+    if (!osr::app.session_active.load()) {
+      reason = "no session is running";
+      return false;
+    }
+    if (camera_action_busy(i)) {
+      reason = fmt::format("camera {} has an action still finishing", i);
+      return false;
+    }
+    cam_control_dispatch(i, CamAction::Restart);
+    return true;
+  }
+
+  bool session_start(bool record, std::string& reason) override
+  {
+    if (camera_count() == 0) {
+      reason = "no cameras in the session";
+      return false;
+    }
+    if (osr::app.recording.load()) {
+      reason = "already recording";
+      return false;
+    }
+    if (!record && osr::app.session_active.load()) {
+      reason = "a session is already running";
+      return false;
+    }
+    if (session_action_busy()) {
+      reason = "a session change is still finishing";
+      return false;
+    }
+    g_session_control = std::async(std::launch::async, [record] {
+      if (osr::app.shutdown_thread.valid())
+        osr::app.shutdown_thread.wait();
+      if (record) {
+        record_transition();  // the Record button's own path, preview and disk guard included
+      } else {
+        if (!osr::app.session_active.load() && !start_session(false))
+          return;
+        start_preview();
+      }
+      Fl::awake(sync_session_buttons);
+    });
+    return true;
+  }
+
+  bool session_stop(std::string& reason) override
+  {
+    if (!osr::app.session_active.load() && !osr::app.recording.load()) {
+      reason = "no session is running";
+      return false;
+    }
+    if (session_action_busy()) {
+      reason = "a session change is still finishing";
+      return false;
+    }
+    g_session_control = std::async(std::launch::async, [] {
+      stop_session();  // the Stop button's path: every camera finalises its own file
+      Fl::awake(sync_session_buttons);
+    });
+    return true;
+  }
+
+  bool config_reload(std::string& reason) override
+  {
+    if (osr::app.session_active.load() || osr::app.recording.load()) {
+      reason = "stop the session before reloading the session file";
+      return false;
+    }
+    // session.conf rebuilds the camera list, which is the UI thread's own state: queue it there.
+    Fl::awake([](void*) {
+      load_session();
+      Fl::awake();
+    },
+              nullptr);
+    return true;
+  }
+
+ private:
+  std::mutex sample_mutex_;  // fifo status calls come from the HTTP layer's threads
+  gint64 last_sample_us_ = 0;
+  std::uint64_t last_frames_[osr::App::kMaxSources] = {};
+  double last_fps_[osr::App::kMaxSources] = {};
+};
+
 auto main() -> int
 {
   /* init GStreamer */
@@ -5120,6 +5358,16 @@ auto main() -> int
   sigaction(SIGTERM, &shutdown_action, nullptr);
   sigaction(SIGINT, &shutdown_action, nullptr);
   Fl::add_timeout(0.1, shutdown_poll, nullptr);
+
+  // The control API: the same actions the buttons call, on the loopback only. A port already in use
+  // must never stop a take, so a failed bind is logged and the window carries on.
+  static AppControlBackend control_backend;
+  const int control_api_port = osr::control::control_port();
+  if (osr::control::start_server(control_backend, control_api_port))
+    logAppend(fmt::format("control API: http://127.0.0.1:{}/api/status", control_api_port));
+  else
+    logAppend(fmt::format("control API: 127.0.0.1:{} is taken - the window still works, curl does not",
+                          control_api_port));
 
   const int result = Fl::run();
 

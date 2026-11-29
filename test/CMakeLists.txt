@@ -18,7 +18,8 @@ add_executable(OpenStudioRecorder_test
     source/naming_test.cpp
     source/session_conf_test.cpp
     source/pipeline_reuse_test.cpp
-    source/camera_control_test.cpp)
+    source/camera_control_test.cpp
+    source/control_api_test.cpp)
 target_link_libraries(
     OpenStudioRecorder_test PRIVATE
     OpenStudioRecorder_lib

@@ -37,6 +37,8 @@ ENDIF()
 
 find_package(NDI)
 find_package(FLTK CONFIG REQUIRED)
+# The control API's socket layer only: request handling is ours and is tested without this.
+find_package(httplib CONFIG REQUIRED)
 
 # ---- Declare library ----
 
@@ -48,6 +50,9 @@ add_library(
     # The per-camera control flags, in the lib for the same reason: a stop's reach is testable
     # without a device.
     source/camera_control.cpp
+    # The control API's request handler, in the lib so the gate drives every endpoint through a
+    # stub backend - no socket, no pipeline, no window.
+    source/control_api.cpp
 )
 
 target_include_directories(
@@ -65,6 +70,9 @@ target_link_libraries(OpenStudioRecorder_lib PRIVATE fmt::fmt)
 
 add_executable(OpenStudioRecorder_exe WIN32
     source/main.cpp
+    # The localhost control API's listener. The handler it calls lives in the lib; only this file
+    # needs the HTTP library.
+    source/control_server.cpp
     source/UserInterface.cxx
     # The recorder's glue onto the vendored JPEG XS demux (plain C).
     source/jxs_range_probe.c
@@ -93,7 +101,7 @@ set_property(TARGET OpenStudioRecorder_exe PROPERTY OUTPUT_NAME OpenStudioRecord
 
 target_compile_features(OpenStudioRecorder_exe PRIVATE cxx_std_20)
 
-target_link_libraries(OpenStudioRecorder_exe PRIVATE OpenStudioRecorder_lib fmt::fmt fltk fltk_gl fltk_forms fltk_images)
+target_link_libraries(OpenStudioRecorder_exe PRIVATE OpenStudioRecorder_lib fmt::fmt fltk fltk_gl fltk_forms fltk_images httplib::httplib)
 
 target_include_directories(OpenStudioRecorder_exe PUBLIC ${FLTK_INCLUDE_DIRS})
 target_include_directories(OpenStudioRecorder_exe PUBLIC ${GSTREAMER_INCLUDE_DIRS})

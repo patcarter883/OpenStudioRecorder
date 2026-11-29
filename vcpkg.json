@@ -6,7 +6,11 @@
         "name": "fmt",
         "version>=": "11.0.2"
     },
-    "fltk"
+    "fltk",
+    {
+        "name": "cpp-httplib",
+        "default-features": false
+    }
   ],
   "default-features": [],
   "features": {
