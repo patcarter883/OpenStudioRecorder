@@ -16,6 +16,7 @@ add_executable(OpenStudioRecorder_test
     source/jxs_range_declaration_test.cpp
     source/audio_routing_test.cpp
     source/naming_test.cpp
+    source/session_conf_test.cpp
     source/pipeline_reuse_test.cpp)
 target_link_libraries(
     OpenStudioRecorder_test PRIVATE

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <utility>
@@ -33,6 +34,8 @@
 #endif
 
 #include "main.h"
+#include "naming.h"        // the take's "<root>-<label>-<NNN>" file names
+#include "session_conf.h"  // session.conf's versions, root and per-source labels
 
 #include <gst/net/gstnet.h>
 #include <gst/video/video.h>  // GstVideoInfo, for the match tap's decoded YUY2 geometry; and
@@ -75,6 +78,7 @@ static bool source_audio(size_t i);
 static void update_source_list();  // the session is saved from here; load_session() calls back into it
 static void save_session();
 static void load_session();  // declared before findDevices(), defined with the session code below
+static std::string default_take_root();  // defined with the session code: where a first take writes
 static const char* record_mode_name(size_t i);
 
 namespace osr
@@ -547,7 +551,7 @@ static std::string segment_path(size_t i);
 static void write_recording_sidecars(bool final)
 {
   gchar* utc_stop = final ? g_date_time_format_iso8601(g_date_time_new_now_utc()) : nullptr;
-  for (size_t i = 0; i < osr::config.filenames.size(); ++i) {
+  for (size_t i = 0; i < camera_count() && i < osr::App::kMaxSources; ++i) {
     // One label for either kind of camera: a network camera has no GstDevice to ask.
     const std::string device = camera_label(i);
 
@@ -1029,6 +1033,8 @@ static void* findDevices()
   // Bring back the operator's last session, and say where this process logs: both answer "where was I"
   // and "where do I look afterwards".
   load_session();
+  if (osr::config.root.empty())
+    osr::config.root = default_take_root();
   logAppend(fmt::format("Log: {}", log_file_path()));
 
   return NULL;
@@ -1217,14 +1223,17 @@ static bool source_audio(size_t i)
 // tab-separated on purpose: this file is written and read by this code alone, and a text format that
 // can be read with `cat` beats a half-written parser for a struct we would have to serialise anyway.
 //
-//   v	2
+//   v	3
+//   root	<the take's folder and name>
 //   codec	<dnxhr|prores>
 //   quality	<low|medium|high>
-//   device	<capture node>	<audio identity>[|<audio identity>...]	<filename>
-//   jxs	<host>	<api_port>	<name>	<transport>	<group>	<group_index>	<port>	<mode>	<audio>	<filename>
+//   device	<capture node>	<audio identity>[|<audio identity>...]	<label>
+//   jxs	<host>	<api_port>	<name>	<transport>	<group>	<group_index>	<port>	<mode>	<audio>	<label>
 //
 // The device line's audio field is '-' when the source has no audio. A v1 file's device line has a
-// single identity and no '|', which loads as a one-element list (see audio_routing.h).
+// single identity and no '|', which loads as a one-element list (see audio_routing.h). A v1 or v2
+// file's last field is a whole file name and loads as root + label (see session_conf.h); every save
+// writes v3.
 //
 // Sources are restored by IDENTITY, never by index: /dev/videoN renumbers across reboots and a
 // restarted monitor hands back different objects. A source that is not present is reported and left
@@ -1239,19 +1248,28 @@ static std::string session_file_path()
   return fmt::format("{}/session.conf", dir);
 }
 
-static std::vector<std::string> split_tabs(const std::string& line)
+// Where a take writes when the session does not say: the operator's Videos folder, under the
+// moment it started, so a first take never lands in the program's own directory.
+static std::string default_take_root()
 {
-  std::vector<std::string> fields;
-  size_t start = 0;
-  while (true)
-  {
-    const size_t tab = line.find('\t', start);
-    fields.push_back(line.substr(start, tab == std::string::npos ? std::string::npos : tab - start));
-    if (tab == std::string::npos)
-      break;
-    start = tab + 1;
-  }
-  return fields;
+  const gchar* videos = g_get_user_special_dir(G_USER_DIRECTORY_VIDEOS);
+  const gchar* home = g_get_home_dir();
+  const std::string dir = videos != nullptr ? videos : fmt::format("{}/Videos", home ? home : ".");
+  GDateTime* now = g_date_time_new_now_local();
+  gchar* stamp = g_date_time_format(now, "%Y-%m-%d_%H%M%S");
+  const std::string root = fmt::format("{}/OSR_{}", dir, stamp != nullptr ? stamp : "take");
+  g_free(stamp);
+  g_date_time_unref(now);
+  return root;
+}
+
+// The take's files go in its own folder, which is the root's directory: made once, before the space
+// check looks at it and before a file is reserved there.
+static void ensure_take_folder()
+{
+  const auto slash = osr::config.root.find_last_of("/\\");
+  if (slash != std::string::npos && slash > 0)
+    g_mkdir_with_parents(osr::config.root.substr(0, slash).c_str(), 0755);
 }
 
 // How an audio device is written down and looked for again: the node's name is stable, the ALSA path
@@ -1312,18 +1330,22 @@ static GstDevice* find_audio_device_by_identity(const std::string& identity)
   return found;
 }
 
+// A source's label as it is written to the session: the operator's own when there is one.
+static std::string source_label(size_t i)
+{
+  return i < osr::config.labels.size() && !osr::config.labels[i].empty()
+             ? osr::config.labels[i]
+             : fmt::format("cam{}", i);
+}
+
 static void save_session()
 {
-  std::ofstream out(session_file_path(), std::ios::trunc);
-  if (!out.is_open())
-    return;
-
-  out << "v\t" << osr::kSessionVersion << "\n";
-  out << "codec\t" << (osr::config.codec == osr::Codec::DNxHR ? "dnxhr" : "prores") << "\n";
-  out << "quality\t"
-      << (osr::config.quality == osr::Quality::Low ? "low"
-          : osr::config.quality == osr::Quality::Medium ? "medium" : "high")
-      << "\n";
+  osr::SessionConf conf;
+  conf.root = osr::config.root;
+  conf.codec = osr::config.codec == osr::Codec::DNxHR ? "dnxhr" : "prores";
+  conf.quality = osr::config.quality == osr::Quality::Low     ? "low"
+                 : osr::config.quality == osr::Quality::Medium ? "medium"
+                                                              : "high";
 
   for (size_t i = 0; i < osr::config.video_sources.size(); ++i)
   {
@@ -1338,23 +1360,36 @@ static void save_session()
     line.node = node;
     for (GstDevice* audio : audio_devices_of(i))
       line.audio.push_back(audio_device_identity(audio));
-    line.filename = i < osr::config.filenames.size() ? osr::config.filenames[i] : std::string{};
-    out << osr::session_device_line(line) << "\n";
+    line.filename = source_label(i);
+    conf.sources.push_back({osr::split_fields(osr::session_device_line(line))});
   }
 
   for (size_t j = 0; j < osr::config.jxs_cameras.size(); ++j)
   {
     const osr::JxsCamera& cam = osr::config.jxs_cameras[j];
     const size_t slot = osr::config.video_sources.size() + j;
-    const std::string filename = slot < osr::config.filenames.size() ? osr::config.filenames[slot] : std::string{};
-    out << "jxs\t" << cam.host << "\t" << cam.api_port << "\t" << cam.name << "\t"
-        << (cam.transport == osr::JxsTransport::Multicast ? "multicast" : "unicast") << "\t"
-        << cam.group << "\t" << cam.group_index << "\t" << cam.port << "\t"
-        << (cam.mode == osr::JxsRecordMode::Passthrough ? "passthrough"
-            : cam.mode == osr::JxsRecordMode::ToMkv ? "tomkv" : "encode")
-        << "\t" << (cam.audio ? 1 : 0) << "\t" << filename << "\n";
+    const std::string label = source_label(slot);
+    const std::vector<std::string> fields = {
+        "jxs",
+        cam.host,
+        cam.api_port,
+        cam.name,
+        cam.transport == osr::JxsTransport::Multicast ? "multicast" : "unicast",
+        cam.group,
+        std::to_string(cam.group_index),
+        std::to_string(cam.port),
+        cam.mode == osr::JxsRecordMode::Passthrough ? "passthrough"
+        : cam.mode == osr::JxsRecordMode::ToMkv    ? "tomkv"
+                                                   : "encode",
+        cam.audio ? "1" : "0",
+        label};
+    conf.sources.push_back({fields});
   }
-  out.close();
+
+  std::ofstream out(session_file_path(), std::ios::trunc);
+  if (!out.is_open())
+    return;
+  out << osr::format_session_conf(conf);
 }
 
 static void load_session()
@@ -1363,24 +1398,27 @@ static void load_session()
   if (!in.is_open())
     return;
 
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const osr::SessionConf conf = osr::parse_session_conf(text);
+
+  // A v1/v2 file's per-source paths arrive here already split into a root and labels.
+  if (!conf.root.empty())
+    osr::config.root = conf.root;
+  osr::config.codec = (conf.codec == "prores") ? osr::Codec::ProRes : osr::Codec::DNxHR;
+  osr::config.quality = (conf.quality == "low")      ? osr::Quality::Low
+                        : (conf.quality == "medium") ? osr::Quality::Medium
+                                                     : osr::Quality::High;
+
   size_t restored = 0;
   size_t missing = 0;
-  std::string line;
-  while (std::getline(in, line))
+  for (const osr::SessionSource& source : conf.sources)
   {
-    if (line.empty() || line[0] == '#')
-      continue;
-    const std::vector<std::string> f = split_tabs(line);
-    if (f.empty())
-      continue;
+    const std::vector<std::string>& f = source.fields;
+    const std::string label = source.label().empty()
+                                  ? fmt::format("cam{}", osr::config.labels.size())
+                                  : source.label();
 
-    if (f[0] == "codec" && f.size() > 1)
-      osr::config.codec = (f[1] == "prores") ? osr::Codec::ProRes : osr::Codec::DNxHR;
-    else if (f[0] == "quality" && f.size() > 1)
-      osr::config.quality = (f[1] == "low") ? osr::Quality::Low
-                            : (f[1] == "medium") ? osr::Quality::Medium
-                                                 : osr::Quality::High;
-    else if (f[0] == "device" && f.size() >= 4)
+    if (source.is_device() && f.size() >= 4)
     {
       GstDevice* video = find_video_device_by_capture_node(f[1]);
       if (video == nullptr)
@@ -1402,12 +1440,10 @@ static void load_session()
         audio.push_back(device);
       }
       osr::config.audio_sources.push_back(audio);
-      osr::config.filenames.push_back(f[3].empty()
-                                          ? fmt::format("cam{}", osr::config.filenames.size())
-                                          : f[3]);
+      osr::config.labels.push_back(label);
       ++restored;
     }
-    else if (f[0] == "jxs" && f.size() >= 11)
+    else if (source.is_jxs() && f.size() >= 11)
     {
       osr::JxsCamera cam;
       cam.host = f[1];
@@ -1422,9 +1458,7 @@ static void load_session()
                                         : osr::JxsRecordMode::Encode;
       cam.audio = f[9] == "1";
       osr::config.jxs_cameras.push_back(cam);
-      osr::config.filenames.push_back(f[10].empty()
-                                          ? fmt::format("cam{}", osr::config.filenames.size())
-                                          : f[10]);
+      osr::config.labels.push_back(label);
       ++restored;
     }
   }
@@ -1467,13 +1501,13 @@ static bool disk_guard_for_take()
   const double bytes_per_sec_per_camera = estimated_bytes_per_frame() * osr::config.v_framerate;
   const double gb_per_hour = bytes_per_sec_per_camera * 3600.0 * static_cast<double>(cameras) / 1e9;
 
+  // The take's own folder: the root names the folder and the file, so the root's directory is the
+  // filesystem the take grows on.
   std::string dir = ".";
-  if (!osr::config.filenames.empty() && !osr::config.filenames[0].empty())
   {
-    const std::string& file = osr::config.filenames[0];
-    const auto slash = file.find_last_of("/\\");
-    if (slash != std::string::npos)
-      dir = file.substr(0, slash);
+    const auto slash = osr::config.root.find_last_of("/\\");
+    if (slash != std::string::npos && slash > 0)
+      dir = osr::config.root.substr(0, slash);
   }
 
   unsigned long long free_bytes = 0;
@@ -1512,11 +1546,11 @@ static int g_camera_set_generation = 0;
 
 static void update_source_list()
 {
-  // Every camera needs a filename: it is what names its take, and a slot without one cannot record.
+  // Every camera needs a label: it is what marks its file, and a slot without one cannot record.
   // The vector is kept aligned with the camera set here, at the one place the set changes, so a
   // camera added by either path (device or JXS) can never end up with no name.
-  while (osr::config.filenames.size() < camera_count())
-    osr::config.filenames.emplace_back(fmt::format("cam{}", osr::config.filenames.size()));
+  while (osr::config.labels.size() < camera_count())
+    osr::config.labels.emplace_back(fmt::format("cam{}", osr::config.labels.size()));
   // The camera set moved, so any preview tiles built from the old one are stale.
   ++g_camera_set_generation;
 
@@ -1547,7 +1581,7 @@ static void update_source_list()
       }
     }
     auto display_text = fmt::format("{} / {} -> {}",
-                                    video_name, audio_name, osr::config.filenames[i]);
+                                    video_name, audio_name, source_label(i));
     osr::app.ui->browser_source_list->add(display_text.c_str());
   }
   // Adding or dropping an audio track rewrites this list, so keep the operator's selection.
@@ -1834,14 +1868,14 @@ static void jxs_add_camera_cb(Fl_Button*, void*)
                           cam.host, has_audio ? "present" : "absent", url));
   }
 
-  // The filename the recording uses. The operator's filename field wins when set; the
-  // camera's own label is the fallback, so a take is never blocked on typing one.
+  // The label this camera's files carry. The operator's field wins when set; the camera's own
+  // name is the fallback, so a take is never blocked on typing one.
   const char* fn = osr::app.ui->filename_input->value();
   std::string base = (fn && *fn) ? fn
                                  : (cam.name.empty() ? fmt::format("jxs_{}", cam.host)
                                                      : cam.name);
   osr::config.jxs_cameras.push_back(cam);
-  osr::config.filenames.push_back(base);
+  osr::config.labels.push_back(base);
   // The new camera's slot must not inherit a previous camera's measured range - and adding shifts
   // nothing here, but removal later will, so every slot's answer is dropped whenever the set moves.
   reset_jxs_declared_ranges();
@@ -2594,9 +2628,11 @@ static void jxs_controls_dest_cb(Fl_Button*, void*)
 
 void add_source_cb(Fl_Button*, void*)
 {
-  const char* filename = osr::app.ui->filename_input->value();
-  if (!filename || strlen(filename) == 0) {
-    logAppend("Error: Please enter a target filename before adding a source.");
+  // The field is the source's label in the take's file names, not a path: the take's folder and
+  // name come from the session root.
+  const char* label = osr::app.ui->filename_input->value();
+  if (!label || strlen(label) == 0) {
+    logAppend("Error: Please enter a label for this source before adding it.");
     return;
   }
 
@@ -2608,7 +2644,7 @@ void add_source_cb(Fl_Button*, void*)
     if (device != nullptr && std::find(audio.begin(), audio.end(), device) == audio.end())
       audio.push_back(device);
   osr::config.audio_sources.push_back(audio);
-  osr::config.filenames.push_back(std::string(filename));
+  osr::config.labels.push_back(std::string(label));
 
   osr::app.ui->filename_input->value("");
   update_source_list();
@@ -2631,7 +2667,7 @@ void remove_source_cb(Fl_Button*, void*)
       osr::config.audio_sources.erase(osr::config.audio_sources.begin()
                                       + static_cast<ptrdiff_t>(idx));
     }
-    osr::config.filenames.erase(osr::config.filenames.begin()
+    osr::config.labels.erase(osr::config.labels.begin()
                                 + static_cast<ptrdiff_t>(idx));
     // Removing a camera shifts every later one into a different slot, so every slot's measured
     // range is stale now.
@@ -3905,38 +3941,45 @@ static void build_preview_pipeline()
   }
 }
 
-// Per-camera output file for the camera's current segment. The first segment of a take keeps the
-// name the operator typed; later ones are suffixed _seg2, _seg3 ... so a restart never
-// overwrites footage that is already on disk.
+// Per-camera output file for the camera's current segment: "<root>-<label>-<NNN>". The number is
+// claimed by creating the file (naming.h), once per segment: the muxer's location, the sidecar and
+// the log all name the same file rather than reserving a new one each.
 static std::string segment_path(size_t i)
 {
-  const int seg = osr::app.source[i].segment.load();
-  std::string base = osr::config.filenames[i];
-  // A name with no directory means "the process's working directory", which for the service is the
-  // application's own folder - so a take would scatter its cameras across two trees, the ones with a
-  // path in the folder the operator meant and the ones without into the program directory. Follow the
-  // first source's directory instead; only when no source names one does the working directory stand.
-  if (base.find_first_of("/\\") == std::string::npos) {
-    for (const std::string& named : osr::config.filenames) {
-      const auto slash = named.find_last_of("/\\");
-      if (slash != std::string::npos) {
-        base = named.substr(0, slash + 1) + base;
-        break;
-      }
-    }
-  }
-  if (seg > 1)
-    base += fmt::format("_seg{}", seg);
-  // A JXS camera's own mode decides the container, not the take's codec: passthrough
-  // records the camera's transport stream verbatim and ToMkv writes lossless FFV1 in
-  // Matroska. Both are per camera because they describe that camera's link.
+  const std::string label =
+      i < osr::config.labels.size() ? osr::config.labels[i] : fmt::format("cam{}", i);
+
+  // A JXS camera's own mode decides the container, not the take's codec: passthrough records the
+  // camera's transport stream verbatim and ToMkv writes lossless FFV1 in Matroska. Both are per
+  // camera because they describe that camera's link.
+  std::string extension;
   if (is_jxs(i)) {
     if (jxs_of(i).mode == osr::JxsRecordMode::Passthrough)
-      return base + ".ts";
-    if (jxs_of(i).mode == osr::JxsRecordMode::ToMkv)
-      return base + ".mkv";
+      extension = ".ts";
+    else if (jxs_of(i).mode == osr::JxsRecordMode::ToMkv)
+      extension = ".mkv";
   }
-  return base + osr::get_filename_extension(osr::config.codec);
+  if (extension.empty())
+    extension = osr::get_filename_extension(osr::config.codec);
+
+  const std::string root = osr::config.root.empty() ? std::string{"take"} : osr::config.root;
+  const std::string stem = root + "-" + osr::sanitise_label(label);
+
+  if (i >= osr::App::kMaxSources)
+    return osr::numbered_path(stem, 1, extension);
+
+  osr::SourceState& state = osr::app.source[i];
+  const int segment = state.segment.load();
+  std::lock_guard<std::mutex> lock(state.file_mutex);
+  if (state.file_segment != segment || state.file.empty()) {
+    state.file = osr::reserve_path(stem, extension);
+    state.file_segment = segment;
+    if (state.file.empty())
+      logAppend(fmt::format(
+          "Error: cannot reserve a file named {} in {} - check the directory exists and is writable",
+          stem, root));
+  }
+  return state.file;
 }
 
 // Build the encode (consumer) pipeline for ONE camera and return it: one encoder chain, one
@@ -4561,6 +4604,8 @@ static bool start_session(bool record)
 
   // The disk guard runs before a single camera thread starts: a take refused here costs a click, a
   // take that dies of a full filesystem costs the end of the show.
+  if (record)
+    ensure_take_folder();
   if (record && !disk_guard_for_take())
     return false;
 
@@ -4575,6 +4620,12 @@ static bool start_session(bool record)
     osr::app.source[i].restarts.store(0);
     osr::app.source[i].gave_up.store(false);
     osr::app.source[i].recording.store(false);
+    {
+      // A new take reserves its own files: segment 1 of this take is not segment 1 of the last one.
+      std::lock_guard<std::mutex> lock(osr::app.source[i].file_mutex);
+      osr::app.source[i].file.clear();
+      osr::app.source[i].file_segment = 0;
+    }
     {
       std::lock_guard<std::mutex> lock(osr::app.notes_mutex);
       osr::app.source_segments[i].clear();
@@ -4728,8 +4779,7 @@ static void record_transition()
                         camera_count()));
   for (size_t i = 0; i < camera_count()
        && i < osr::App::kMaxSources; ++i) {
-    logAppend(fmt::format("  CAM {} -> {}  (restarts write _seg2, _seg3, ...)",
-                          i, segment_path(i)));
+    logAppend(fmt::format("  CAM {} -> {}  (a restart takes the next number)", i, segment_path(i)));
   }
 
   Fl::lock();

@@ -103,8 +103,11 @@ struct Config
   // Parallel to video_sources: the audio devices each source records as its own tracks. Empty for
   // a source with no audio; a JXS camera's audio comes from the camera, not from here.
   std::vector<std::vector<GstDevice*>> audio_sources;
-  std::vector<std::string> filenames;  // Maps to sources: filenames[i] is the
-                                       // output file for sources[i]
+  // The take's output names, shared by every camera: root is the session's folder plus its name,
+  // labels[i] is source i's own label. A segment file is "<root>-<label>-<NNN>.<ext>" - see
+  // naming.h - so all of a take's cameras land in one folder under one name.
+  std::string root;
+  std::vector<std::string> labels;  // Parallel to the source slots; a label, not a path
 
   // Per-camera override for the range conversion. An entry here wins; leaving the vector empty (or
   // shorter than the camera list) means "decide from the capture device" - see
@@ -166,6 +169,13 @@ struct SourceState
   std::atomic_bool gave_up{false};    // restart budget exhausted; no longer recording
   std::atomic<int>  segment{1};       // 1 == the first file of the take
   std::atomic<int>  restarts{0};      // successful restarts this session
+
+  // The file this camera's current segment reserved, so every caller in a segment - the muxer's
+  // location, the sidecar, the log - names the same file instead of reserving a new number each.
+  // Guarded by file_mutex, with the segment number it belongs to.
+  std::mutex  file_mutex;
+  std::string file;
+  int         file_segment = 0;
 };
 
 struct App
