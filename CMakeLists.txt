@@ -45,6 +45,9 @@ add_library(
     source/lib.cpp
     # The take's file names, in the lib so the gate can pin them without a camera or a pipeline.
     source/naming.cpp
+    # The per-camera control flags, in the lib for the same reason: a stop's reach is testable
+    # without a device.
+    source/camera_control.cpp
 )
 
 target_include_directories(
