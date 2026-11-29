@@ -8,7 +8,7 @@ class UserInterface {open
   } {
     Fl_Window main_window {
       label {Open Studio Recorder} open
-      xywh {1092 612 940 350} type Double align 80 visible
+      xywh {1092 612 940 400} type Double align 80 visible
     } {
       Fl_Group {} {
         label Sources open
@@ -119,6 +119,33 @@ class UserInterface {open
       Fl_Text_Display logDisplay {
         label Log selected
         xywh {490 65 440 275}
+      }
+      Fl_Group {} {
+        label {Selected Camera} open
+        xywh {55 335 615 50}
+      } {
+        Fl_Output cam_state_out {
+          xywh {119 340 295 20}
+          tooltip {State of the camera selected in the list above}
+        }
+        Fl_Button btn_cam_start {
+          label Start
+          callback cam_start_cb
+          xywh {420 340 70 20}
+          tooltip {Start the camera selected in the list above}
+        }
+        Fl_Button btn_cam_stop {
+          label Stop
+          callback cam_stop_cb
+          xywh {494 340 70 20}
+          tooltip {Stop the camera selected in the list - the others keep recording}
+        }
+        Fl_Button btn_cam_restart {
+          label Restart
+          callback cam_restart_cb
+          xywh {568 340 100 20}
+          tooltip {Stop the selected camera, then start it on the next segment number}
+        }
       }
     }
   }

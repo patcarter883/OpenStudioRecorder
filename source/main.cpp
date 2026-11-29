@@ -4222,7 +4222,19 @@ static std::string gst_error_reason(const gchar* debug_info)
 
 static void shutdown_and_release(GstElement*& element) { osr_shutdown_and_release(element); }
 
+// One camera's thread for as long as it is asked to run. It leaves either because the take is over
+// (stop_requested) or because THIS camera was stopped (camera_stop), and either way it finalises its
+// own file on the way out. Whether it gave up is recorded on the camera, so the state the slot is
+// left in is the thread's own outcome rather than something the operator's click assumes.
+static void camera_thread_body(size_t i);
+
 static void camera_thread(size_t i)
+{
+  camera_thread_body(i);
+  osr::camera_finish(osr::app.source[i].state, osr::app.source[i].gave_up.load());
+}
+
+static void camera_thread_body(size_t i)
 {
   GstElement* capture = nullptr;
   GstElement* encode = nullptr;
@@ -4295,16 +4307,23 @@ static void camera_thread(size_t i)
     return true;
   };
 
+  const auto stopping = [i]() {
+    return osr::app.stop_requested.load() || osr::app.source[i].camera_stop.load();
+  };
+
   segment_started = gst_util_get_timestamp();
   running = build_and_start();
-  if (running && osr::app.recording.load()) {
-    open_segment_record(i, "");
-    segment_started = gst_util_get_timestamp();
-  } else if (!running) {
+  if (running) {
+    osr::app.source[i].state.store(osr::kCameraRunning);
+    if (osr::app.recording.load()) {
+      open_segment_record(i, "");
+      segment_started = gst_util_get_timestamp();
+    }
+  } else {
     append_note(i, "could not start this camera");
   }
 
-  while (osr::app.run.load() && !osr::app.stop_requested.load()) {
+  while (osr::app.run.load() && !stopping()) {
     if (!running) {
       // ---- rebuild path -------------------------------------------------
       if (!osr::app.recording.load()) {
@@ -4334,10 +4353,9 @@ static void camera_thread(size_t i)
                                  fail_streak, osr::config.restart_max_attempts,
                                  GST_TIME_AS_MSECONDS(backoff)));
       const GstClockTime wake = gst_util_get_timestamp() + backoff;
-      while (osr::app.run.load() && !osr::app.stop_requested.load()
-             && gst_util_get_timestamp() < wake)
+      while (osr::app.run.load() && !stopping() && gst_util_get_timestamp() < wake)
         g_usleep(50 * 1000);
-      if (!osr::app.run.load() || osr::app.stop_requested.load()) {
+      if (!osr::app.run.load() || stopping()) {
         teardown();
         return;
       }
@@ -4346,6 +4364,7 @@ static void camera_thread(size_t i)
       segment_started = gst_util_get_timestamp();  // anchor the healthy test to THIS attempt
       running = build_and_start();
       if (running) {
+        osr::app.source[i].state.store(osr::kCameraRunning);
         osr::app.source[i].restarts.fetch_add(1);
         open_segment_record(i, "restart");
         segment_started = gst_util_get_timestamp();
@@ -4466,8 +4485,121 @@ static void camera_thread(size_t i)
   teardown();
 }
 
-// The preview pipeline is shared by every camera and never restarted: a camera's producers
-// re-register under the same names and the preview picks them up by itself.
+// ---- per-camera control: ONE camera's start, stop and restart -----------------------------------
+//
+// The pipeline work stays in camera_thread; these only move the flags and join the ONE thread they
+// name, so every other camera keeps recording straight through a stop. A stop waits for that
+// camera's muxer to write its footer, so these must never run in a UI callback: the callbacks hand
+// them to a worker (cam_control_dispatch below). Safe from any other thread, one action per camera
+// at a time.
+
+static bool start_preview();
+
+// Everything that starts or joins a camera thread takes this: a take can be stopping on the UI
+// thread while the operator stops one camera, and camera_threads is not a container two writers may
+// touch at once. Camera threads themselves never take it, so waiting on one while holding it is safe.
+static std::mutex g_camera_threads_mutex;
+
+static bool camera_slot(size_t i) { return i < camera_count() && i < osr::App::kMaxSources; }
+
+// A camera's EOS reaches the preview's tile for it too, and on a rig with one camera that can end the
+// shared preview. During a take the preview is part of the take, so rebuild it for the cameras still
+// running; while the preview is alive this does nothing at all, so a per-camera stop never disturbs
+// anyone else's tile.
+static void restart_preview_if_ended()
+{
+  if (osr::app.preview_running.load() || !osr::app.recording.load())
+    return;
+  bool any_active = false;
+  for (size_t k = 0; k < camera_count() && k < osr::App::kMaxSources; ++k)
+    any_active = any_active || osr::camera_is_active(osr::app.source[k].state.load());
+  if (!any_active)
+    return;
+  if (osr::app.preview_thread.valid())
+    osr::app.preview_thread.wait();
+  if (osr::app.preview_pipeline != nullptr && !osr::app.preview_running.load())
+    start_preview();
+}
+
+// Start camera i's thread. The caller has already put the slot into kCameraStarting and, for a
+// restart, moved it to its next segment.
+static void launch_camera_thread(size_t i)
+{
+  if (osr::app.camera_threads.size() <= i)
+    osr::app.camera_threads.resize(i + 1);
+  osr::app.camera_threads[i] = std::async(std::launch::async, camera_thread, i);
+}
+
+static bool camera_start(size_t i)
+{
+  if (!camera_slot(i))
+    return false;
+  {
+    std::lock_guard<std::mutex> lock(g_camera_threads_mutex);
+    osr::SourceState& s = osr::app.source[i];
+    if (!osr::app.session_active.load()) {
+      append_note(i, "not started: no session is running");
+      return false;
+    }
+    if (!osr::camera_can_start(s.state.load())) {
+      append_note(i, fmt::format("not started: already {}",
+                                 osr::camera_state_name(s.state.load())));
+      return false;
+    }
+    // A thread that has already returned is joined before its future is replaced, never during.
+    if (i < osr::app.camera_threads.size() && osr::app.camera_threads[i].valid())
+      osr::app.camera_threads[i].wait();
+
+    // The next number, never the file this camera was stopped on: its footer is already written,
+    // and a fresh muxer on an existing file would truncate it. segment keys the file memo
+    // (segment_path), so this increment is what makes a restart write somewhere new.
+    s.segment.fetch_add(1);
+    s.restarts.fetch_add(1);
+    s.gave_up.store(false);
+    s.recording.store(false);
+    osr::camera_begin_start(s.state, s.camera_stop);
+    launch_camera_thread(i);
+    append_note(i, fmt::format("camera started by the operator -> {}", segment_path(i)));
+  }
+  // Outside the lock: rebuilding the preview can wait seconds, and the UI thread needs that lock to
+  // stop a take.
+  restart_preview_if_ended();
+  return true;
+}
+
+static bool camera_stop(size_t i)
+{
+  if (!camera_slot(i))
+    return false;
+  {
+    std::lock_guard<std::mutex> lock(g_camera_threads_mutex);
+    osr::SourceState& s = osr::app.source[i];
+    if (!osr::camera_request_stop(s.state, s.camera_stop))
+      return false;
+
+    // Only this camera's thread is joined: the others are recording and are not touched. The thread
+    // finalises its own file (EOS into its own muxer) before it returns, so when this does, that
+    // file is closed and the preview has lost exactly one producer.
+    if (i < osr::app.camera_threads.size() && osr::app.camera_threads[i].valid())
+      osr::app.camera_threads[i].wait();
+
+    append_note(i, "camera stopped - its file is closed, the other cameras were not touched");
+  }
+  restart_preview_if_ended();
+  return true;
+}
+
+static bool camera_restart(size_t i)
+{
+  if (!camera_slot(i))
+    return false;
+  if (osr::camera_is_active(osr::app.source[i].state.load()) && !camera_stop(i))
+    return false;
+  return camera_start(i);
+}
+
+// The preview pipeline is shared by every camera and is rebuilt only when it has ended: a camera's
+// producers re-register under the same names and a live preview picks them up by itself.
 static void preview_thread_fn()
 {
   auto bus = gst_element_get_bus(osr::app.preview_pipeline);
@@ -4586,6 +4718,7 @@ static bool start_preview()
 // Start a take: one camera thread per source, each owning its own pair of pipelines from here on.
 static bool start_session(bool record)
 {
+  std::lock_guard<std::mutex> lock(g_camera_threads_mutex);
   if (camera_count() == 0) {
     logAppend("Error: No sources added.");
     return false;
@@ -4615,6 +4748,13 @@ static bool start_session(bool record)
   size_t n = camera_count();
   if (n > osr::App::kMaxSources)
     n = osr::App::kMaxSources;
+
+  // Every slot starts this take with no stop against it: a camera stopped by hand in the last take
+  // must not come back into this one already asked to stop.
+  for (size_t i = 0; i < osr::App::kMaxSources; ++i) {
+    osr::app.source[i].camera_stop.store(false);
+    osr::app.source[i].state.store(osr::kCameraIdle);
+  }
   for (size_t i = 0; i < n; ++i) {
     osr::app.source[i].segment.store(1);
     osr::app.source[i].restarts.store(0);
@@ -4631,7 +4771,8 @@ static bool start_session(bool record)
       osr::app.source_segments[i].clear();
       osr::app.source_notes[i].clear();
     }
-    osr::app.camera_threads.push_back(std::async(std::launch::async, camera_thread, i));
+    osr::camera_begin_start(osr::app.source[i].state, osr::app.source[i].camera_stop);
+    launch_camera_thread(i);
   }
   return true;
 }
@@ -4646,8 +4787,13 @@ static bool start_session(bool record)
 // preview never finalises; the take's own producers then re-register under the same names.
 static void stop_session_impl(bool detach)
 {
+  std::lock_guard<std::mutex> lock(g_camera_threads_mutex);
   osr::app.stop_requested.store(true);
   osr::app.detach_requested.store(detach);
+  // "Stop everything" is still every camera's own flag: a per-camera stop means the same thing to
+  // one thread as the global stop means to all of them, so nothing depends on which one it saw.
+  for (size_t i = 0; i < osr::App::kMaxSources; ++i)
+    osr::app.source[i].camera_stop.store(true);
 
   if (!detach && osr::app.preview_pipeline && osr::app.preview_running.load())
     gst_element_send_event(osr::app.preview_pipeline, gst_event_new_eos());
@@ -4845,6 +4991,94 @@ void btn_stop_cb(Fl_Button*, void*)
   Fl::awake();
 }
 
+// ---- the per-camera buttons ---------------------------------------------------------------------
+//
+// They act on the row selected in the camera list, and they never do the work themselves: stopping
+// one camera waits for its muxer to write that file's footer, which is seconds, and seconds on the UI
+// thread is the frozen window this app has had before. One worker per camera; a click while that
+// camera's previous action is still running is dropped rather than queued behind a thread that is
+// already leaving.
+
+static size_t selected_camera()
+{
+  const int row = osr::app.ui->browser_source_list->value();
+  if (row <= 0)
+    return SIZE_MAX;
+  return static_cast<size_t>(row - 1);
+}
+
+enum class CamAction
+{
+  Start,
+  Stop,
+  Restart
+};
+
+static std::future<void> g_camera_control[osr::App::kMaxSources];
+
+static void cam_control_dispatch(size_t i, CamAction action)
+{
+  if (i >= osr::App::kMaxSources)
+    return;
+  if (g_camera_control[i].valid()
+      && g_camera_control[i].wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+    logAppend(fmt::format("CAM {}: a start/stop is still finishing - try again when it ends", i));
+    return;
+  }
+  g_camera_control[i] = std::async(std::launch::async, [i, action]()
+  {
+    switch (action) {
+    case CamAction::Start:
+      camera_start(i);
+      break;
+    case CamAction::Stop:
+      camera_stop(i);
+      break;
+    case CamAction::Restart:
+      camera_restart(i);
+      break;
+    }
+    Fl::awake();  // the state label then reads the flags its own thread has just set
+  });
+}
+
+static void cam_action_from_ui(CamAction action)
+{
+  const size_t i = selected_camera();
+  if (i == SIZE_MAX) {
+    logAppend("Select a camera in the list first.");
+    return;
+  }
+  cam_control_dispatch(i, action);
+}
+
+void cam_start_cb(Fl_Button*, void*) { cam_action_from_ui(CamAction::Start); }
+void cam_stop_cb(Fl_Button*, void*) { cam_action_from_ui(CamAction::Stop); }
+void cam_restart_cb(Fl_Button*, void*) { cam_action_from_ui(CamAction::Restart); }
+
+// The selected camera's state, from the atomic its own thread writes, plus the last thing that
+// happened to it - the one place an operator can see "this camera stopped" without reading the log.
+static void cam_state_poll_cb(void*)
+{
+  const size_t i = selected_camera();
+  std::string text = "select a camera";
+  if (i != SIZE_MAX && camera_slot(i)) {
+    text = fmt::format("cam{} {}", i, osr::camera_state_name(osr::app.source[i].state.load()));
+    std::string last;
+    {
+      std::lock_guard<std::mutex> lock(osr::app.notes_mutex);
+      if (!osr::app.source_notes[i].empty())
+        last = osr::app.source_notes[i].back();
+    }
+    if (!last.empty())
+      text += " - " + last;
+  }
+  Fl::lock();
+  osr::app.ui->cam_state_out->value(text.c_str());
+  Fl::unlock();
+  Fl::repeat_timeout(0.5, cam_state_poll_cb, nullptr);
+}
+
 auto main() -> int
 {
   /* init GStreamer */
@@ -4873,6 +5107,9 @@ auto main() -> int
   Fl::lock();
   initUi();
   findDevices();
+  // The per-camera state label is refreshed from the atomics on the UI thread, never written from a
+  // camera thread: the widgets belong to this thread alone.
+  Fl::add_timeout(0.5, cam_state_poll_cb, nullptr);
 
   // SIGTERM is what `systemctl --user stop` sends. Route it through the loop so the shutdown below
   // runs - finalising every take - instead of the process dying with truncated files.

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <string>
 #include "range_declaration.h"  // osr::RangeMode: the range policy and what each leg declares
+#include "camera_control.h"     // osr::CameraState: one camera's own lifecycle flags
 #include "UserInterface.h"
 // jxs_controls.h is SELF-GUARDING: its whole body - the control client AND the image-match
 // helper - sits inside an include guard and, for C++, inside extern "C". It is therefore included
@@ -169,6 +170,11 @@ struct SourceState
   std::atomic_bool gave_up{false};    // restart budget exhausted; no longer recording
   std::atomic<int>  segment{1};       // 1 == the first file of the take
   std::atomic<int>  restarts{0};      // successful restarts this session
+
+  // This camera's own lifecycle, independent of the app-wide run/stop flags: one camera can be
+  // stopped and started again while every other keeps recording. Values are osr::CameraState.
+  std::atomic<int>  state{kCameraIdle};
+  std::atomic_bool  camera_stop{false};  // operator asked for THIS camera to finish
 
   // The file this camera's current segment reserved, so every caller in a segment - the muxer's
   // location, the sidecar, the log - names the same file instead of reserving a new number each.
