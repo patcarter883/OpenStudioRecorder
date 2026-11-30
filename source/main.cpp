@@ -32,6 +32,7 @@
 #endif
 
 #include "main.h"
+#include "single_instance.h"
 
 #include <gst/net/gstnet.h>
 #include <gst/video/video.h>  // GstVideoInfo, for the match tap's decoded YUY2 geometry; and
@@ -4488,6 +4489,25 @@ void btn_stop_cb(Fl_Button*, void*)
 
 auto main() -> int
 {
+  /* One instance per session: a second copy opens the same cameras and the same take names. */
+  const std::string lock_path = osr::default_lock_path();
+  long lock_holder = 0;
+  const int instance_lock = osr::acquire_single_instance_lock(lock_path.c_str(), &lock_holder);
+  if (instance_lock == osr::kSingleInstanceBusy) {
+    const std::string holder = lock_holder > 0 ? " (pid " + std::to_string(lock_holder) + ")" : "";
+    std::fprintf(stderr,
+        "OpenStudioRecorder is already running%s. Refusing to start a second instance: two copies "
+        "fight over the same capture devices, session file and take filenames.\n",
+        holder.c_str());
+    // Exit 0 on purpose: a service unit with Restart=on-failure must not bounce this in a loop.
+    return 0;
+  }
+  if (instance_lock == osr::kSingleInstanceNoLock) {
+    std::fprintf(stderr,
+        "OpenStudioRecorder: could not create the instance lock at %s - starting without the "
+        "single-instance guard.\n", lock_path.c_str());
+  }
+
   /* init GStreamer */
   g_setenv("GST_DEBUG", "0", TRUE);
   g_setenv("GST_DEBUG_DUMP_DOT_DIR", "./", TRUE);
