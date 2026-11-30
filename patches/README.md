@@ -60,6 +60,18 @@ This is the patch that makes a take with dropped frames muxable at all when the 
 large; small gaps still produce an index whose positions are the source's, which is why the
 record leg is additionally rate-corrected (see `fix/cfr-record-leg`).
 
+**Verified against stock 1.28.9** with a 200-frame stream carrying a deliberate 300-frame
+hole after frame 100 (>127 edit units, i.e. a source losing 10 s): stock aborts
+`assertion failed: (index_pos_diff < 127 && index_pos_diff >= -127)` and dumps core
+(`rc=134`) — the take dies with no footer. With 0004 the same stream exits 0 and the file
+reads back 200 frames with a real timecode.
+
+**Read the result honestly: it records the hole, it does not fill it.** The patched file
+declares `duration=16.667 s` for 6.667 s of essence, because the index now starts a second
+segment at position 400. That is the muxer surviving a discontinuity, not a take that is
+aligned — an index-trusting reader still sees a file longer than its video. Alignment comes
+from rate-correcting the leg (`videorate`), which is why the two changes belong together.
+
 ## Applicability
 
 Applies to gst-plugins-bad **1.28.6**, **1.28.7** and current `main` (1.29.x): the
