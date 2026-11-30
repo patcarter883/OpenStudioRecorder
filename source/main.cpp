@@ -510,16 +510,37 @@ static std::string json_escape(const std::string& in)
 static void frame_rate_watchdog()
 {
   uint64_t prev[osr::app.kMaxSources] = {};
+  uint64_t seen_epoch[osr::app.kMaxSources] = {};
+  GstClockTime first_moved[osr::app.kMaxSources] = {};
+  GstClockTime last_moved[osr::app.kMaxSources] = {};
   int low_ticks[osr::app.kMaxSources] = {};
   const int fps = osr::config.v_framerate;
+  const osr::StallPolicy stall_policy;
   while (osr::app.watchdog_should_run.load()) {
     g_usleep(G_USEC_PER_SEC);
+    const GstClockTime now = gst_util_get_timestamp();
+    const bool recording = osr::app.recording.load();
     size_t n = camera_count();
     if (n > osr::app.kMaxSources) n = osr::app.kMaxSources;
     for (size_t i = 0; i < n; ++i) {
-      const uint64_t now = osr::app.source_frame_counts[i].load(std::memory_order_relaxed);
-      const int64_t delta = static_cast<int64_t>(now - prev[i]);
-      prev[i] = now;
+      // A rebuild is a new segment: its first frames are not late, they have not happened yet.
+      const uint64_t epoch = osr::app.source_epoch[i].load(std::memory_order_relaxed);
+      if (epoch != seen_epoch[i]) {
+        seen_epoch[i] = epoch;
+        first_moved[i] = 0;
+        last_moved[i] = 0;
+        low_ticks[i] = 0;
+        osr::app.source_restart_requested[i].store(false);
+      }
+
+      const uint64_t frames = osr::app.source_frame_counts[i].load(std::memory_order_relaxed);
+      const int64_t delta = static_cast<int64_t>(frames - prev[i]);
+      prev[i] = frames;
+      if (delta > 0) {
+        last_moved[i] = now;
+        if (first_moved[i] == 0)
+          first_moved[i] = now;
+      }
       if (fps > 0 && delta < fps * 8 / 10) {
         if (++low_ticks[i] >= 2) {
           osr::app.source_drop_estimates[i].fetch_add(fps - delta);
@@ -529,6 +550,22 @@ static void frame_rate_watchdog()
         }
       } else {
         low_ticks[i] = 0;
+      }
+
+      // Silence during a take is a dead branch, and a dead branch that is left alone writes a file
+      // whose audio outlives its picture. Rotate the segment instead: the camera thread closes what
+      // it has (a valid file up to the last real frame) and starts a new one.
+      if (last_moved[i] != 0) {
+        const int64_t silent = GST_TIME_AS_SECONDS(now - last_moved[i]);
+        const int64_t age = GST_TIME_AS_SECONDS(now - first_moved[i]);
+        if (stall_policy.should_restart(recording, osr::app.source[i].gave_up.load(), silent, age)) {
+          osr::app.source_stall_seconds[i].store(silent);
+          if (!osr::app.source_restart_requested[i].exchange(true))
+            logAppend(fmt::format(
+                "WARN: source {} has delivered no frames for {} s during the take - rotating to a "
+                "new segment so the file cannot end up with audio past its picture",
+                i, silent));
+        }
       }
     }
   }
@@ -4254,6 +4291,7 @@ static void camera_thread(size_t i)
 
   segment_started = gst_util_get_timestamp();
   running = build_and_start();
+  if (running) osr::app.source_epoch[i].fetch_add(1);
   if (running && osr::app.recording.load()) {
     open_segment_record(i, "");
     segment_started = gst_util_get_timestamp();
@@ -4302,6 +4340,7 @@ static void camera_thread(size_t i)
       osr::app.source[i].segment.fetch_add(1);
       segment_started = gst_util_get_timestamp();  // anchor the healthy test to THIS attempt
       running = build_and_start();
+      if (running) osr::app.source_epoch[i].fetch_add(1);
       if (running) {
         osr::app.source[i].restarts.fetch_add(1);
         open_segment_record(i, "restart");
@@ -4311,8 +4350,13 @@ static void camera_thread(size_t i)
       continue;
     }
 
-    // ---- watch path -----------------------------------------------------
+    // ---- watchdog escalation --------------------------------------------
+    // The fps watchdog is the only thread ticking while this one blocks on the bus, so it owns the
+    // decision that a branch is silent; this thread owns the pipelines, so it performs the rotation.
     std::string failure;
+    if (running && osr::app.source_restart_requested[i].exchange(false))
+      failure = fmt::format("capture stopped delivering frames for {} s during the take",
+                            osr::app.source_stall_seconds[i].load());
     bool saw_eos = false;
 
     if (capture_bus) {
