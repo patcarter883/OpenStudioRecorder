@@ -33,6 +33,33 @@ separate compliance decision.
 
 Read MXF timecode with `ffmpeg -i` — **`ffprobe` cannot display it** and will report nothing.
 
+## `0004-mxfmux-index-gaps-segments-and-discontinuities.patch`
+
+**What it fixes.** Three defects in the index table writer, all visible once a source
+drops frames or restarts:
+
+1. On rollover past `G_MAXUINT16 / 11` entries the new segment copied the *previous*
+   segment's `index_start_position`, so every segment after the first claimed position 0 —
+   the index no longer described the file.
+2. A presentation-position difference beyond ±127 edit units (the signed `temporal_offset`
+   field) could not be encoded at all, and upstream had no path for it.
+3. A new segment or a flush was indistinguishable from a gap, so a restarted capture
+   re-based its timeline and got recorded as a backwards jump.
+
+**What the patch does** (60 added lines):
+
+* `gst_mxf_mux_add_index_segment()` — one constructor for every segment, so rollover
+  (`prev.start + prev.duration`), a jump (the frame's own position) and the first segment
+  all set `index_start_position` correctly.
+* `rebase` flag set on `GST_EVENT_SEGMENT` / `GST_EVENT_FLUSH_STOP`: the next buffer's
+  position is adopted rather than counted as a gap.
+* A jump of ±127 edit units or more starts a new segment at that frame's position and
+  re-bases, so the discontinuity is *recorded* instead of aborting the mux.
+
+This is the patch that makes a take with dropped frames muxable at all when the gap is
+large; small gaps still produce an index whose positions are the source's, which is why the
+record leg is additionally rate-corrected (see `fix/cfr-record-leg`).
+
 ## Applicability
 
 Applies to gst-plugins-bad **1.28.6**, **1.28.7** and current `main` (1.29.x): the
