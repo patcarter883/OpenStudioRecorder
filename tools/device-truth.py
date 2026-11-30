@@ -152,26 +152,44 @@ def negotiated(dev):
     }, None
 
 
-def delivered(dev, seconds, fourcc, size, fps):
-    """Arrival spacing and repeat estimate over a real capture."""
-    rate = str(int(round(fps or 30)))
-    base = ["ffmpeg", "-hide_banner", "-f", "v4l2",
-            "-input_format", (fourcc or "yuyv422").lower(),
-            "-video_size", size or "1920x1080",
-            "-framerate", rate, "-t", str(seconds), "-i", dev]
-    info, ok = run(base[:2] + ["-v", "info"] + base[2:] + ["-vf", "showinfo", "-f", "null", "-"],
-                   timeout=seconds + 120)
-    pts = [float(x) for x in re.findall(r"pts_time:([\d.]+)", info)]
-    intervals = sorted(round(b - a, 4) for a, b in zip(pts, pts[1:]) if b > a)
+FFMPEG_FORMAT = {"YUYV": "yuyv422", "MJPG": "mjpeg", "NV12": "nv12", "BGR3": "bgr24"}
 
-    md5, ok2 = run(base[:2] + ["-v", "error"] + base[2:] + ["-f", "framemd5", "-"],
-                   timeout=seconds + 120)
-    hashes = [l.split(",")[-1].strip() for l in md5.splitlines()
+
+def delivered(dev, seconds, fourcc, size, fps):
+    """Arrival spacing and repeat estimate over a real capture, in one device open."""
+    import tempfile
+    rate = str(int(round(fps or 30)))
+    video_format = FFMPEG_FORMAT.get((fourcc or "YUYV").upper(), (fourcc or "yuyv422").lower())
+    with tempfile.NamedTemporaryFile(suffix=".md5", delete=False) as tmp:
+        path = tmp.name
+    base = ["ffmpeg", "-hide_banner", "-y", "-v", "info",
+            "-f", "v4l2",
+            "-input_format", video_format,
+            "-video_size", size or "1920x1080",
+            "-framerate", rate, "-t", str(seconds), "-i", dev,
+            "-vf", "showinfo", "-f", "framemd5", path]
+    out, ok = run(base, timeout=seconds + 120)
+    try:
+        with open(path) as fh:
+            md5_text = fh.read()
+    except OSError:
+        md5_text = ""
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    pts = [float(x) for x in re.findall(r"pts_time:([\d.]+)", out)]
+    intervals = sorted(round(b - a, 4) for a, b in zip(pts, pts[1:]) if b > a)
+    hashes = [l.split(",")[-1].strip() for l in md5_text.splitlines()
               if l and not l.startswith("#")]
     repeats = sum(1 for a, b in zip(hashes, hashes[1:]) if a == b)
 
     result = {"frames": len(hashes), "capture_s": seconds,
-              "repeat_frames": repeats, "ok": ok and ok2}
+              "repeat_frames": repeats, "ok": ok}
+    if not hashes:
+        # Surface why, rather than reporting a silent zero.
+        result["error_tail"] = [l for l in out.splitlines() if l.strip()][-4:]
     if intervals:
         nominal = 1.0 / (fps or 30.0)
         result.update({
@@ -255,6 +273,9 @@ def main():
                 print(f"bursty pairs      {d['bursty_pairs']} intervals under half a frame")
             print(f"repeats           {d['repeat_frames']} of {d['frames']} frames "
                   f"identical to their predecessor")
+            if d.get("error_tail"):
+                for line in d["error_tail"]:
+                    print(f"  ffmpeg          {line}")
     return 0
 
 
