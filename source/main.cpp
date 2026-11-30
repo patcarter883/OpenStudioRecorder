@@ -2934,17 +2934,20 @@ static GstElement* build_capture_pipeline(size_t i)
         gst_structure_get_string(video_device_props, OSR_VIDEO_SRC_PROP);
     if (!video_device_path)
       video_device_path = gst_structure_get_string(video_device_props, "device.name");
-    // rtc: the timecode is anchored to the system clock (per frame, with a 250 ms drift resync),
-    // so every camera's file in a take shares one TC origin - multicam sync works and a
+    // rtc: every camera's file in a take shares one TC origin, so multicam sync works and a
     // restarted segment keeps its true position in the take. Metadata only: the stamper never
     // touches PTS, so muxing, A/V sync and the muxer's indexing are unaffected.
+    // videorate before the stamper is what makes that true: timecodestamper COUNTS frames and
+    // the MXF timecode track counts edit units, so a source that loses a frame would shift
+    // every later timecode by 1/fps and drift away from its sibling cameras and its own audio.
+    // Rate-correcting here holds the last frame instead, so frames written == elapsed x fps.
     // The colour of this leg is the DEVICE's, never this file's: v4l2src validates the colorimetry
     // named here against the device's own and refuses the stream when they differ ("Device
     // '/dev/video0' does not support bt709 colorimetry" -> not-negotiated), so a constant here does
     // not re-tag the samples, it stops the camera. Stating none leaves the device's own statement on
     // the wire, which is what the consumer legs then declare (see declared_caps_for_camera).
     pipelineStr += fmt::format(
-        "{} ! {} ! timecodestamper auto-resync=false  set=always source=rtc ! ",
+        "{} ! {} ! videorate ! timecodestamper auto-resync=false  set=always source=rtc ! ",
         video_source_element(osr::config.video_sources[i]),
         make_video_caps_string_without_colorimetry());
 
@@ -3168,7 +3171,7 @@ static void jxs_pad_added(GstElement* demux, GstPad* pad, gpointer user)
           "! filesink location={} sync=false "
           "jvt. ! queue max-size-time={} ! videoconvert "
           "! capsfilter caps=\"{}\""
-          " ! timecodestamper auto-resync=false set=always source=rtc "
+          " ! videorate ! timecodestamper auto-resync=false set=always source=rtc "
           "! queue",
           escape(mkv_file.c_str(), {' '}, '\\'), osr::config.max_buffer_time,
           jxs_video_branch_caps(i));
@@ -3177,7 +3180,7 @@ static void jxs_pad_added(GstElement* demux, GstPad* pad, gpointer user)
           "queue max-size-buffers=8 ! capsfilter caps=\"image/x-jxsc,sampling=(string)YCbCr-4:2:0\" "
           "! svtjpegxsdec ! videoconvert "
           "! capsfilter caps=\"{}\""
-          " ! timecodestamper auto-resync=false set=always source=rtc "
+          " ! videorate ! timecodestamper auto-resync=false set=always source=rtc "
           "! queue max-size-time={}",
           jxs_video_branch_caps(i), osr::config.max_buffer_time);
     }
