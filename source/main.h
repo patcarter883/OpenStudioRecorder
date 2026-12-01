@@ -32,7 +32,8 @@ namespace osr
 enum class Codec
 {
   DNxHR,  // avenc_dnxhd -> mxfmux/.mxf
-  ProRes  // avenc_prores_ks -> matroskamux/.mkv
+  ProRes, // avenc_prores_ks -> matroskamux/.mkv
+  HTJ2K   // openjphenc (source/gst-plugin/openjphenc) -> mxfmux/.mxf; royalty-free mezzanine
 };
 
 enum class Quality

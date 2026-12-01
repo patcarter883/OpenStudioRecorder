@@ -76,6 +76,12 @@ class UserInterface {open
             callback cb_codec_select
             xywh {0 0 100 20}
           }
+          MenuItem {} {
+            label {HTJ2K (openjphenc)}
+            user_data {osr::Codec::HTJ2K}
+            callback cb_codec_select
+            xywh {0 0 100 20}
+          }
         }
         Fl_Choice quality_select {
           label Quality open
