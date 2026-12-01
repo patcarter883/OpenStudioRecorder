@@ -217,6 +217,77 @@ QPlainTextEdit {
     selection-background-color: #1c4a58;
 }
 
+/* The log strip is the shell's own furniture, so it is styled here and not by the panes. Everything
+ * inside #logStrip is scoped: the pane pages carry their own stylesheet, and nothing in the strip may
+ * fall back to the light platform palette. Review finding: the strip rendered light with a blank
+ * panel while the rest of the console was dark. */
+QWidget#logStrip,
+QStackedWidget#logPages {
+    background: #12161a;
+    color: #a8b2bb;
+}
+
+QWidget#logStrip QTabBar#logTabs {
+    background: transparent;
+    border: 0;
+}
+
+QWidget#logStrip QTabBar#logTabs::tab {
+    background: transparent;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    color: #8b959e;
+    padding: 6px 12px;
+}
+
+QWidget#logStrip QTabBar#logTabs::tab:selected {
+    border-bottom-color: #35c8f0;
+    color: #dbe2e8;
+}
+
+QWidget#logStrip QTabBar#logTabs::tab:hover:!selected {
+    color: #b8c2cb;
+}
+
+/* The tab bar's scroll arrows, when the strip is too narrow for three tabs. */
+QWidget#logStrip QTabBar#logTabs QToolButton {
+    background: #12161a;
+    border: 0;
+    color: #78838d;
+}
+
+QWidget#logStrip QLineEdit,
+QLineEdit#logFilter {
+    background: #0f1317;
+    border: 1px solid #242a31;
+    border-radius: 6px;
+    color: #a8b2bb;
+    padding: 3px 8px;
+    font-family: "monospace";
+    font-size: 12px;
+    selection-background-color: #1c4a58;
+}
+
+QWidget#logStrip QLineEdit:focus,
+QLineEdit#logFilter:focus {
+    border-color: #1c4a58;
+}
+
+QWidget#logStrip QPlainTextEdit,
+QWidget#logStrip QTextEdit,
+QPlainTextEdit#logSession,
+QPlainTextEdit#logCameras,
+QPlainTextEdit#logEncoder {
+    background: #0f1317;
+    border: 1px solid #242a31;
+    border-radius: 6px;
+    color: #a8b2bb;
+    font-family: "monospace";
+    font-size: 12px;
+    selection-background-color: #1c4a58;
+    selection-color: #dbe2e8;
+}
+
 QStatusBar {
     background: #0c0f12;
     border-top: 1px solid #242a31;

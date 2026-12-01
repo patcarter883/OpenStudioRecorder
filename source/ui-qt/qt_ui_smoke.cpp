@@ -6,11 +6,14 @@
 // run on a headless box does not need the wrapper.
 
 #include <QApplication>
+#include <QComboBox>
 #include <QCoreApplication>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QStandardItemModel>
 #include <QString>
 #include <QToolButton>
 #include <QVariant>
@@ -181,6 +184,21 @@ int main()
   // The theme is a resource: if rcc dropped it the window would be unstyled and so would this check.
   check(!top->styleSheet().isEmpty(), "the console theme was not applied");
 
+  auto* codec = control<QComboBox>(top, "codecCombo");
+  check(codec != nullptr, "the Configure page has no codec combo");
+  if (codec != nullptr)
+  {
+    const int htj2k = codec->findText(QStringLiteral("HTJ2K"));
+    check(htj2k >= 0, "HTJ2K is missing from the codec list");
+    const auto* model = qobject_cast<const QStandardItemModel*>(codec->model());
+    check(model != nullptr && model->item(htj2k) != nullptr
+              && (model->item(htj2k)->flags() & Qt::ItemIsEnabled),
+          "HTJ2K is offered but disabled, though osr::Codec has it");
+    check(codec->findText(QStringLiteral("DNxHR")) >= 0
+              && codec->findText(QStringLiteral("ProRes")) >= 0,
+          "DNxHR or ProRes went missing from the codec list");
+  }
+
   // -- the log strip -----------------------------------------------------
   auto* log_session = control<QPlainTextEdit>(top, "logSession");
   auto* log_cameras = control<QPlainTextEdit>(top, "logCameras");
@@ -200,6 +218,26 @@ int main()
   check(log_session != nullptr
             && log_session->toPlainText().contains(QStringLiteral("take opened")),
         "the log strip did not accept a session line");
+
+  // The strip is painted in the console palette and the line is really drawn: a styled-but-blank
+  // pane was the reported defect, and offscreen still renders real pixels.
+  if (log_session != nullptr)
+  {
+    const QImage shot = log_session->grab().toImage();
+    const auto luminance = [](QRgb px)
+    { return (qRed(px) * 299 + qGreen(px) * 587 + qBlue(px) * 114) / 1000; };
+    const int background = luminance(shot.pixel(shot.width() - 6, shot.height() / 2));
+    check(background < 60, "the log pane is not painted in the dark console palette");
+    int lit = 0;
+    for (int y = 0; y < shot.height(); ++y)
+    {
+      for (int x = 0; x < qMin(shot.width(), 260); ++x)
+      {
+        lit += luminance(shot.pixel(x, y)) > 110 ? 1 : 0;
+      }
+    }
+    check(lit > 40, "the log pane shows no text after a known line was appended");
+  }
 
   if (filter != nullptr)
   {

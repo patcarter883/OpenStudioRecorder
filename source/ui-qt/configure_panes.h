@@ -146,6 +146,7 @@ class configure_panes : public QWidget
   QCheckBox* camera_audio_ = nullptr;
   QCheckBox* camera_match_ = nullptr;
   QLabel* cameras_note_ = nullptr;
+  QLabel* camera_gaps_ = nullptr;
   QPushButton* controls_button_ = nullptr;
   QPushButton* match_button_ = nullptr;
 };

@@ -15,8 +15,6 @@
 #include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSpinBox>
-#include <QStandardItem>
-#include <QStandardItemModel>
 #include <QTableWidget>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -31,46 +29,38 @@
 
 namespace
 {
-// The codec list is identified by a stable id rather than by osr::Codec's ordinal: DNxHR, HTJ2K and
-// ProRes must keep the positions the sketch gives them even on a tree where HTJ2K has not merged
-// yet. `has_htj2k_codec` is the compile-time answer, so this file builds on both.
+// The codec list is identified by a stable id rather than by osr::Codec's ordinal, so the combo can
+// put the entries in the order the sketch gives them. osr::Codec has all three (HTJ2K arrived with
+// the JPEG 2000 Part 15 encoder merge), so every id has a real enumerator behind it.
 constexpr int kDnxhr = 0;
 constexpr int kHtj2k = 2;
 constexpr int kProres = 1;
 
-template <typename C>
-concept has_htj2k_codec = requires { C::HTJ2K; };
-
-constexpr bool kBuildHasHtj2k = has_htj2k_codec<osr::Codec>;
-
-template <typename C>
-constexpr int codec_id_of(C codec)
+constexpr int codec_id_of(osr::Codec codec)
 {
-  if constexpr (has_htj2k_codec<C>)
+  switch (codec)
   {
-    if (codec == C::HTJ2K)
-    {
+    case osr::Codec::HTJ2K:
       return kHtj2k;
-    }
+    case osr::Codec::ProRes:
+      return kProres;
+    case osr::Codec::DNxHR:
+    default:
+      return kDnxhr;
   }
-  return codec == C::DNxHR ? kDnxhr : kProres;
 }
 
-template <typename C>
-constexpr C codec_for_id(int id)
+constexpr osr::Codec codec_for_id(int id)
 {
-  if (id == kProres)
+  switch (id)
   {
-    return C::ProRes;
+    case kHtj2k:
+      return osr::Codec::HTJ2K;
+    case kProres:
+      return osr::Codec::ProRes;
+    default:
+      return osr::Codec::DNxHR;
   }
-  if constexpr (has_htj2k_codec<C>)
-  {
-    if (id == kHtj2k)
-    {
-      return C::HTJ2K;
-    }
-  }
-  return C::DNxHR;
 }
 
 QString codec_name(int id)
@@ -432,21 +422,6 @@ void configure_panes::build_session_card(QVBoxLayout* column)
   codec_combo_->addItem(QStringLiteral("DNxHR"), kDnxhr);
   codec_combo_->addItem(QStringLiteral("HTJ2K"), kHtj2k);
   codec_combo_->addItem(QStringLiteral("ProRes"), kProres);
-  if (!kBuildHasHtj2k)
-  {
-    // Honest, not absent: the sketch's third codec is listed so the gap is visible, but this tree's
-    // osr::Codec has no HTJ2K yet, so picking it would write a value the recorder cannot honour.
-    if (auto* model = qobject_cast<QStandardItemModel*>(codec_combo_->model()))
-    {
-      if (QStandardItem* item = model->item(1))
-      {
-        item->setEnabled(false);
-      }
-    }
-    codec_combo_->setItemData(
-        1, QStringLiteral("HTJ2K is not in this build: osr::Codec has no HTJ2K enumerator yet."),
-        Qt::ToolTipRole);
-  }
 
   quality_combo_ = combo(QStringLiteral("qualityCombo"));
   quality_combo_->addItem(QStringLiteral("Low"));
@@ -595,18 +570,9 @@ void configure_panes::build_session_card(QVBoxLayout* column)
                    [this](int)
                    {
                      const int id = codec_combo_->currentData().toInt();
-                     if (id == kHtj2k && !kBuildHasHtj2k)
-                     {
-                       // The item is disabled, but a stray programmatic selection must not put an
-                       // unrepresentable codec into osr::Config.
-                       const QSignalBlocker block(codec_combo_);
-                       codec_combo_->setCurrentIndex(
-                           config_ != nullptr ? codec_combo_->findData(codec_id_of(config_->codec)) : 0);
-                       return;
-                     }
                      if (config_ != nullptr)
                      {
-                       config_->codec = codec_for_id<osr::Codec>(id);
+                       config_->codec = codec_for_id(id);
                      }
                      refresh_derived();
                      save();
@@ -741,7 +707,12 @@ void configure_panes::build_sources_card(QVBoxLayout* column)
   roster_->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::SelectedClicked
                            | QAbstractItemView::EditKeyPressed);
   roster_->setShowGrid(false);
-  roster_->setMinimumHeight(140);
+  // The roster is the one elastic thing in this card: it scrolls its own rows when the session grows,
+  // so the card never has to grow past the window and the action row below it can never be pushed
+  // under the fold (review finding: the three buttons were sliced by the card's bottom edge).
+  roster_->setMinimumHeight(96);
+  roster_->setMaximumHeight(140);
+  roster_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
   roster_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
   roster_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
   roster_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
@@ -756,17 +727,23 @@ void configure_panes::build_sources_card(QVBoxLayout* column)
   roster_note_ = hint(QString());
   body->addWidget(roster_note_);
 
+  // The action row is its own layout row with its own margins, not a widget squeezed between two
+  // tables: the card sizes to it, so a card edge can never cut a button in half.
   auto* actions = new QWidget();
+  actions->setObjectName(QStringLiteral("sourceActions"));
   auto* action_row = new QHBoxLayout(actions);
-  action_row->setContentsMargins(0, 0, 0, 0);
+  action_row->setContentsMargins(0, 4, 0, 4);
   action_row->setSpacing(8);
 
   add_source_button_ = new QPushButton(QStringLiteral("Add device source…"));
   add_source_button_->setObjectName(QStringLiteral("addSourceButton"));
+  add_source_button_->setMinimumHeight(30);
   jxs_button_ = new QPushButton(QStringLiteral("JXS Cameras…"));
   jxs_button_->setObjectName(QStringLiteral("jxsDiscoverButton"));
+  jxs_button_->setMinimumHeight(30);
   refresh_button_ = new QPushButton(QStringLiteral("Refresh"));
   refresh_button_->setObjectName(QStringLiteral("refreshButton"));
+  refresh_button_->setMinimumHeight(30);
   refresh_button_->setToolTip(QStringLiteral("Re-read the session's sources from osr::Config."));
   action_row->addWidget(add_source_button_);
   action_row->addWidget(jxs_button_);
@@ -786,7 +763,9 @@ void configure_panes::build_sources_card(QVBoxLayout* column)
   audio_tracks_->setSelectionMode(QAbstractItemView::NoSelection);
   audio_tracks_->setEditTriggers(QAbstractItemView::NoEditTriggers);
   audio_tracks_->setShowGrid(false);
-  audio_tracks_->setMinimumHeight(96);
+  audio_tracks_->setMinimumHeight(64);
+  audio_tracks_->setMaximumHeight(110);
+  audio_tracks_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
   audio_tracks_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
   audio_tracks_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
   audio_tracks_->setColumnWidth(1, 92);
@@ -794,13 +773,13 @@ void configure_panes::build_sources_card(QVBoxLayout* column)
 
   add_track_button_ = new QPushButton(QStringLiteral("Add audio track…"));
   add_track_button_->setObjectName(QStringLiteral("addAudioTrackButton"));
+  add_track_button_->setToolTip(QStringLiteral(
+      "A source's tracks are its own audio devices; every one records to its own track in the file."));
   auto* track_row = new QWidget();
   auto* track_layout = new QHBoxLayout(track_row);
   track_layout->setContentsMargins(0, 0, 0, 0);
   track_layout->setSpacing(8);
   track_layout->addWidget(add_track_button_);
-  track_layout->addWidget(hint(QStringLiteral(
-      "A source's tracks are its own audio devices; every one records to its own track in the file.")));
   track_layout->addStretch(1);
   body->addWidget(track_row);
 
@@ -888,23 +867,21 @@ void configure_panes::build_cameras_card(QVBoxLayout* column)
                        field(QStringLiteral("Group"), camera_group_)));
 
   // Stream shape: resolution, fps and bits/pixel belong to the camera's own encoder and are read
-  // back from it (its /api/controls form), so this build has nowhere to store an edit. They are
-  // shown as the placeholders they are; the audio flag and the record mode are the recorder's own.
-  auto shape_value = [this](const QString& text)
+  // back from it (its /api/controls form), so this build has nowhere to store them. The rule for an
+  // unavailable value is an em dash plus a stated reason, never an invented default.
+  auto shape_value = [this](const QString& reason)
   {
-    auto* label = readout(text);
+    auto* label = readout(QStringLiteral("—"));
     label->setObjectName(QStringLiteral("cameraShapeValue"));
+    label->setToolTip(reason);
     return label;
   };
-  QWidget* resolution = shape_value(QStringLiteral("camera-defined"));
-  resolution->setToolTip(QStringLiteral(
-      "The camera declares its own stream shape; osr::Config has no per-camera resolution."));
-  QWidget* rate = shape_value(QStringLiteral("camera-defined"));
-  rate->setToolTip(
-      QStringLiteral("The camera declares its own frame rate; osr::Config has no per-camera rate."));
-  QWidget* bits = shape_value(QStringLiteral("camera-defined"));
-  bits->setToolTip(
-      QStringLiteral("Bits per pixel follows the camera's JPEG XS profile; no config field exists."));
+  QWidget* resolution = shape_value(QStringLiteral(
+      "Not in osr::Config: the camera declares its own resolution (read from /api/controls)."));
+  QWidget* rate = shape_value(QStringLiteral(
+      "Not in osr::Config: the camera declares its own frame rate (read from /api/controls)."));
+  QWidget* bits = shape_value(QStringLiteral(
+      "Not in osr::Config: bits per pixel follows the camera's JPEG XS profile, not a stored field."));
 
   body->addWidget(pair(field(QStringLiteral("Resolution"), resolution),
                        field(QStringLiteral("Frame rate"), rate)));
@@ -917,8 +894,17 @@ void configure_panes::build_cameras_card(QVBoxLayout* column)
   camera_match_->setObjectName(QStringLiteral("cameraMatchCheck"));
   camera_match_->setEnabled(false);
   camera_match_->setToolTip(QStringLiteral(
-      "Not in osr::Config: matching is a one-shot camera action, not a stored setting."));
+      "Not in osr::Config: matching is a one-shot camera action, not a stored setting — use "
+      "\"Match cameras\"."));
   body->addWidget(field(QStringLiteral("Match"), camera_match_));
+
+  // What this page cannot express, said out loud rather than dressed up as a setting.
+  camera_gaps_ = hint(QStringLiteral(
+      "Gaps: osr::Config stores no per-camera resolution, frame rate or bits/pixel (the camera owns "
+      "them, so they read — until its /api/controls reports), and \"match master\" is an action, not "
+      "a stored setting."));
+  camera_gaps_->setObjectName(QStringLiteral("cameraGaps"));
+  body->addWidget(camera_gaps_);
 
   auto* actions = new QWidget();
   auto* action_row = new QHBoxLayout(actions);
@@ -1237,8 +1223,11 @@ void configure_panes::refresh_derived()
     switch (codec)
     {
       case kHtj2k:
+        // The merge's own numbers: at 1080p 4:2:2, High is reversible and runs at roughly
+        // 460 Mbit/s, Medium (qstep 0.0156) at roughly 105, Low (0.0625) at roughly 35.
         text = QStringLiteral(
-            "HTJ2K at High is lossless (reversible); Low and Medium quantise. Writes %1.")
+            "HTJ2K (JPEG 2000 Part 15) writes %1. Quality High is lossless (reversible, "
+            "~460 Mbit/s at 1080p 4:2:2); Medium (~105 Mbit/s) and Low (~35 Mbit/s) quantise.")
                    .arg(container);
         break;
       case kProres:
@@ -1250,11 +1239,6 @@ void configure_panes::refresh_derived()
         text = QStringLiteral("DNxHR is a fixed-rate 10-bit 4:2:2 codec; High is HQ. Writes %1.")
                    .arg(container);
         break;
-    }
-    if (!kBuildHasHtj2k)
-    {
-      text += QStringLiteral(
-          " HTJ2K is listed but disabled: this build's osr::Codec has no HTJ2K yet.");
     }
     codec_hint_->setText(text);
   }

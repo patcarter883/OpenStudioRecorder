@@ -345,10 +345,20 @@ QWidget* qt_user_interface::build_log_strip()
 
 void qt_user_interface::apply_theme()
 {
+  // Q_INIT_RESOURCE forces the linker to keep the generated resource object. Without it the theme
+  // in a STATIC library is silently dropped: apply_theme() finds no :/theme.qss, applies nothing,
+  // and the shell renders in Qt's light default while the panes (which carry inline stylesheets)
+  // still look dark - an app split between two palettes with no error to explain it.
+  Q_INIT_RESOURCE(osr_theme);
+
   QFile theme(QStringLiteral(":/theme.qss"));
   if (theme.open(QIODevice::ReadOnly | QIODevice::Text))
   {
     window_->setStyleSheet(QString::fromUtf8(theme.readAll()));
+  }
+  else
+  {
+    qWarning("qt-ui: :/theme.qss did not load - the shell will render unstyled");
   }
 }
 
