@@ -37,12 +37,30 @@ ENDIF()
 
 find_package(NDI)
 find_package(FLTK CONFIG REQUIRED)
+# The control API's socket layer only: request handling is ours and is tested without this.
+find_package(httplib CONFIG REQUIRED)
+
+# ---- The Qt 6 console (optional) ----
+# OFF is the shipped FLTK build, and with it nothing below runs: the gate is the same 43 tests.
+# ON adds source/ui-qt/ as a second front end over the SAME recorder: main.cpp is toolkit-free and
+# links into both binaries, so whichever window is up is driving the real pipelines in its own
+# process. Qt comes from the SYSTEM (find_package), never from vcpkg: the manifest is the FLTK app's
+# dependency set, and adding Qt to it would rebuild the world for an option that defaults to off.
+option(OSR_UI_QT "Build the Qt 6 console front end" OFF)
 
 # ---- Declare library ----
 
 add_library(
     OpenStudioRecorder_lib OBJECT
     source/lib.cpp
+    # The take's file names, in the lib so the gate can pin them without a camera or a pipeline.
+    source/naming.cpp
+    # The per-camera control flags, in the lib for the same reason: a stop's reach is testable
+    # without a device.
+    source/camera_control.cpp
+    # The control API's request handler, in the lib so the gate drives every endpoint through a
+    # stub backend - no socket, no pipeline, no window.
+    source/control_api.cpp
 )
 
 target_include_directories(
@@ -56,11 +74,16 @@ target_compile_features(OpenStudioRecorder_lib PUBLIC cxx_std_20)
 find_package(fmt REQUIRED)
 target_link_libraries(OpenStudioRecorder_lib PRIVATE fmt::fmt)
 
-# ---- Declare executable ----
-
-add_executable(OpenStudioRecorder_exe WIN32
+# ---- The recorder itself ---------------------------------------------------------------
+#
+# One translation-unit set, two front ends. main.cpp is toolkit-free (it drives
+# osr::RecorderUi, see source/recorder_ui.h), so the same object files link into the shipped
+# FLTK window and into the Qt console: one process, one recorder, whichever window it shows.
+add_library(OpenStudioRecorder_core STATIC
     source/main.cpp
-    source/UserInterface.cxx
+    # The localhost control API's listener. The handler it calls lives in the lib; only this file
+    # needs the HTTP library.
+    source/control_server.cpp
     # The recorder's glue onto the vendored JPEG XS demux (plain C).
     source/jxs_range_probe.c
     # Vendored verbatim from the OBS plugin (src/mdns/VENDORED.md): the camera
@@ -76,34 +99,32 @@ add_executable(OpenStudioRecorder_exe WIN32
     vendor/jxs/s302m.c
     vendor/jxs/mdns/bridge/mdns.cpp
     vendor/jxs/mdns/bridge/discovery.cpp)
-add_executable(OpenStudioRecorder::exe ALIAS OpenStudioRecorder_exe)
 
 # The vendored JPEG XS units are C11 (jxs_ts.c uses _Atomic for its counters), exactly as they are
 # compiled in the plugin repo - which sets C_STANDARD 11 for the same files. Pinning it here means a
 # compiler whose default C dialect is older cannot silently reject the vendored copy.
-set_target_properties(OpenStudioRecorder_exe PROPERTIES
+set_target_properties(OpenStudioRecorder_core PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED ON)
 
-set_property(TARGET OpenStudioRecorder_exe PROPERTY OUTPUT_NAME OpenStudioRecorder)
+target_compile_features(OpenStudioRecorder_core PUBLIC cxx_std_20)
+target_link_libraries(OpenStudioRecorder_core
+    PUBLIC OpenStudioRecorder_lib fmt::fmt httplib::httplib
+    PRIVATE Threads::Threads)
 
-target_compile_features(OpenStudioRecorder_exe PRIVATE cxx_std_20)
-
-target_link_libraries(OpenStudioRecorder_exe PRIVATE OpenStudioRecorder_lib fmt::fmt fltk fltk_gl fltk_forms fltk_images)
-
-target_include_directories(OpenStudioRecorder_exe PUBLIC ${FLTK_INCLUDE_DIRS})
-target_include_directories(OpenStudioRecorder_exe PUBLIC ${GSTREAMER_INCLUDE_DIRS})
-target_include_directories(OpenStudioRecorder_exe PRIVATE ${NDI_INCLUDE_DIRS})
-# vendor/jxs for the C shims; vendor/jxs/mdns so the vendored TUs' "bridge/..."
-# includes resolve exactly as they do in the plugin repo.
-target_include_directories(OpenStudioRecorder_exe PRIVATE
+target_include_directories(OpenStudioRecorder_core
+    PUBLIC
+    ${GSTREAMER_INCLUDE_DIRS}
+    # main.h includes jxs_controls.h, so every consumer of the recorder's headers needs it too.
     ${CMAKE_CURRENT_SOURCE_DIR}/vendor/jxs
+    # vendor/jxs/mdns so the vendored TUs' "bridge/..." includes resolve exactly as they do in the
+    # plugin repo.
+    PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/vendor/jxs/mdns)
 
 IF (WIN32)
-    target_link_libraries(OpenStudioRecorder_exe PRIVATE ${GSTREAMER_LIBRARIES})
-    target_link_libraries(OpenStudioRecorder_exe PRIVATE Threads::Threads)
+    target_link_libraries(OpenStudioRecorder_core PUBLIC ${GSTREAMER_LIBRARIES})
 ELSE()
-    target_link_libraries(OpenStudioRecorder_exe PRIVATE
+    target_link_libraries(OpenStudioRecorder_core PUBLIC
     PkgConfig::gstreamer
     PkgConfig::gstreamer-net
     PkgConfig::gstreamer-sdp
@@ -112,6 +133,80 @@ ELSE()
     PkgConfig::gstreamer-video
     PkgConfig::gio)
 ENDIF()
+
+# ---- Declare the shipped (FLTK) executable ----
+
+add_executable(OpenStudioRecorder_exe WIN32
+    # The two entry points and the FLTK window behind osr::RecorderUi. main.cpp is toolkit-free now:
+    # these files are the only place the shipped build names an FLTK type.
+    source/fltk_main.cpp
+    source/fltk_recorder_ui.cpp
+    source/fltk_jxs_panes.cpp
+    source/UserInterface.cxx)
+add_executable(OpenStudioRecorder::exe ALIAS OpenStudioRecorder_exe)
+
+set_property(TARGET OpenStudioRecorder_exe PROPERTY OUTPUT_NAME OpenStudioRecorder)
+
+target_compile_features(OpenStudioRecorder_exe PRIVATE cxx_std_20)
+
+target_link_libraries(OpenStudioRecorder_exe PRIVATE OpenStudioRecorder_core fltk fltk_gl fltk_forms fltk_images)
+
+target_include_directories(OpenStudioRecorder_exe PUBLIC ${FLTK_INCLUDE_DIRS})
+target_include_directories(OpenStudioRecorder_exe PRIVATE ${NDI_INCLUDE_DIRS})
+
+# ---- The Qt console front end ----
+
+if(OSR_UI_QT)
+    find_package(Qt6 COMPONENTS Widgets REQUIRED)
+
+    # The shell and its two pane extension points. Every file a pane owner needs is here and only
+    # here: configure_panes.* and live_panes.* are the whole surface they touch.
+    add_library(
+        OpenStudioRecorder_ui_qt STATIC
+        source/ui-qt/qt_user_interface.cpp
+        source/ui-qt/qt_user_interface.h
+        source/ui-qt/log_sink.cpp
+        source/ui-qt/log_sink.h
+        source/ui-qt/configure_panes.cpp
+        source/ui-qt/configure_panes.h
+        source/ui-qt/live_panes.cpp
+        source/ui-qt/live_panes.h)
+
+    target_include_directories(
+        OpenStudioRecorder_ui_qt PUBLIC
+        "${PROJECT_SOURCE_DIR}/source"
+        # main.h (osr::Config) pulls GStreamer headers. They are HEADERS here: the Qt console links
+        # the recorder core, never a toolkit's implementation.
+        ${GSTREAMER_INCLUDE_DIRS})
+
+    target_compile_features(OpenStudioRecorder_ui_qt PUBLIC cxx_std_20)
+    target_link_libraries(OpenStudioRecorder_ui_qt PUBLIC Qt6::Widgets fmt::fmt)
+    # The theme is a compiled-in resource (:/theme.qss), so the binary does not depend on where the
+    # source tree lives.
+    set_target_properties(OpenStudioRecorder_ui_qt PROPERTIES AUTOMOC ON)
+    qt_add_resources(
+        OpenStudioRecorder_ui_qt "osr_theme"
+        PREFIX "/"
+        BASE "${CMAKE_CURRENT_SOURCE_DIR}/source/ui-qt"
+        FILES source/ui-qt/theme.qss)
+
+    # The console IS the recorder: main.cpp (in OpenStudioRecorder_core) runs in this process and the
+    # header's buttons drive the real pipelines. qt_recorder_ui is main.cpp's window; qt_main.cpp is
+    # only the adapter wiring.
+    add_executable(OpenStudioRecorder_qtui WIN32
+        source/ui-qt/qt_main.cpp
+        source/ui-qt/qt_recorder_ui.cpp)
+    set_property(TARGET OpenStudioRecorder_qtui PROPERTY OUTPUT_NAME "OpenStudioRecorder-qtui")
+    target_compile_features(OpenStudioRecorder_qtui PRIVATE cxx_std_20)
+    target_link_libraries(OpenStudioRecorder_qtui PRIVATE
+        OpenStudioRecorder_ui_qt OpenStudioRecorder_core Qt6::Widgets)
+
+    add_custom_target(
+        run-qtui
+        COMMAND OpenStudioRecorder_qtui
+        VERBATIM)
+    add_dependencies(run-qtui OpenStudioRecorder_qtui)
+endif()
 
 # ---- HTJ2K encoder plugin ----
 # No released GStreamer plugin encodes HTJ2K (JPEG 2000 Part 15): openjpegenc is classic JPEG 2000

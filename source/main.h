@@ -1,7 +1,6 @@
 #pragma once
 
 #include <gst/gst.h>
-#include <FL/Fl.H>
 #include <thread>
 #include <vector>
 #include <future>
@@ -10,8 +9,8 @@
 #include <cstdint>
 #include <string>
 #include "range_declaration.h"  // osr::RangeMode: the range policy and what each leg declares
+#include "camera_control.h"     // osr::CameraState: one camera's own lifecycle flags
 #include "stall_policy.h"       // osr::StallPolicy: when silence from a camera forces a segment rotation
-#include "UserInterface.h"
 // jxs_controls.h is SELF-GUARDING: its whole body - the control client AND the image-match
 // helper - sits inside an include guard and, for C++, inside extern "C". It is therefore included
 // plainly here, exactly as a C consumer does, and this consumer needs no wrapper of its own. (It
@@ -21,13 +20,12 @@
 // copy carries the fix; the local wrapper was removed with it.)
 #include "jxs_controls.h"  // JC_GROUP_* / JC_MCAST_DEFAULT_PORT and the image-match helper
 
-// Forward declaration of the UI class at global scope so it can be
-// referenced as a pointer inside the osr namespace even if the full
-// definition is not available here.
-class UserInterface;
-
 namespace osr
 {
+
+// The toolkit-neutral window the recorder drives (recorder_ui.h). main.cpp never names a toolkit
+// type: the FLTK and Qt builds each supply one implementation.
+class RecorderUi;
 
 enum class Codec
 {
@@ -105,8 +103,11 @@ struct Config
   // Parallel to video_sources: the audio devices each source records as its own tracks. Empty for
   // a source with no audio; a JXS camera's audio comes from the camera, not from here.
   std::vector<std::vector<GstDevice*>> audio_sources;
-  std::vector<std::string> filenames;  // Maps to sources: filenames[i] is the
-                                       // output file for sources[i]
+  // The take's output names, shared by every camera: root is the session's folder plus its name,
+  // labels[i] is source i's own label. A segment file is "<root>-<label>-<NNN>.<ext>" - see
+  // naming.h - so all of a take's cameras land in one folder under one name.
+  std::string root;
+  std::vector<std::string> labels;  // Parallel to the source slots; a label, not a path
 
   // Per-camera override for the range conversion. An entry here wins; leaving the vector empty (or
   // shorter than the camera list) means "decide from the capture device" - see
@@ -168,11 +169,23 @@ struct SourceState
   std::atomic_bool gave_up{false};    // restart budget exhausted; no longer recording
   std::atomic<int>  segment{1};       // 1 == the first file of the take
   std::atomic<int>  restarts{0};      // successful restarts this session
+
+  // This camera's own lifecycle, independent of the app-wide run/stop flags: one camera can be
+  // stopped and started again while every other keeps recording. Values are osr::CameraState.
+  std::atomic<int>  state{kCameraIdle};
+  std::atomic_bool  camera_stop{false};  // operator asked for THIS camera to finish
+
+  // The file this camera's current segment reserved, so every caller in a segment - the muxer's
+  // location, the sidecar, the log - names the same file instead of reserving a new number each.
+  // Guarded by file_mutex, with the segment number it belongs to.
+  std::mutex  file_mutex;
+  std::string file;
+  int         file_segment = 0;
 };
 
 struct App
 {
-  UserInterface* ui;
+  RecorderUi* ui;
 
   GstDeviceMonitor* audio_monitor;
   GstDeviceMonitor* video_monitor;
@@ -246,4 +259,10 @@ struct App
   std::atomic_bool watchdog_should_run = false;
   std::future<void> watchdog_thread;
 };
+
+// The recorder's one configuration and one application state, owned by main.cpp. The FLTK window
+// edits config.codec/quality through its menu callbacks, exactly as it always has; the Qt front end
+// reads the same Config.
+extern Config config;
+extern App app;
 }

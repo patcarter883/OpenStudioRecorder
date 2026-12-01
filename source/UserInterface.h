@@ -12,6 +12,10 @@ extern void refresh_sources_cb(Fl_Button*, void*);
 extern void add_source_cb(Fl_Button*, void*);
 extern void btn_jxs_cameras_cb(Fl_Button*, void*);
 extern void btn_jxs_controls_cb(Fl_Button*, void*);
+#include <FL/Fl_Output.H>
+extern void cam_start_cb(Fl_Button*, void*);
+extern void cam_stop_cb(Fl_Button*, void*);
+extern void cam_restart_cb(Fl_Button*, void*);
 #include <FL/Fl_Browser.H>
 extern void remove_source_cb(Fl_Button*, void*);
 #include "main.h"
@@ -35,6 +39,10 @@ public:
   Fl_Button *btn_remove_source;
   Fl_Button *btn_jxs_cameras;
   Fl_Button *btn_jxs_controls;
+  Fl_Output *cam_state_out;
+  Fl_Button *btn_cam_start;
+  Fl_Button *btn_cam_stop;
+  Fl_Button *btn_cam_restart;
   Fl_Choice *codec_select;
   static Fl_Menu_Item menu_codec_select[];
   Fl_Choice *quality_select;

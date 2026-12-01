@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <utility>
@@ -33,22 +34,20 @@
 #endif
 
 #include "main.h"
+#include "naming.h"        // the take's "<root>-<label>-<NNN>" file names
+#include "session_conf.h"  // session.conf's versions, root and per-source labels
+#include "control_server.h"  // the localhost control API: 127.0.0.1 only, the same actions as the buttons
+#include "recorder_core.h"  // run_app() and the JPEG XS camera core the FLTK panes call
+#include "recorder_ui.h"    // the toolkit-neutral window this file drives
 
 #include <gst/net/gstnet.h>
 #include <gst/video/video.h>  // GstVideoInfo, for the match tap's decoded YUY2 geometry; and
                               // GstVideoColorimetry, because a device camera's colour is read, not written
 #include <gio/gio.h>  // GSocket: injected into udpsrc for the IP_MULTICAST_ALL fix
 
-#include <FL/Fl.H>
 #include <fmt/core.h>
 
 #include "lib.hpp"
-
-#include <FL/Fl_Box.H>
-#include <FL/Fl_Check_Button.H>
-#include <FL/Fl_Slider.H>
-#include <FL/Fl_Value_Slider.H>
-#include <FL/Fl_Window.H>
 
 #include "jxs_discovery.h"
 #include "range_declaration.h"  // ColorRange + the unit/encoded mapping (shared with the test)
@@ -75,13 +74,19 @@ static bool source_audio(size_t i);
 static void update_source_list();  // the session is saved from here; load_session() calls back into it
 static void save_session();
 static void load_session();  // declared before findDevices(), defined with the session code below
+static std::string default_take_root();  // defined with the session code: where a first take writes
 static const char* record_mode_name(size_t i);
+static int default_master_choice_index(size_t slave_slot);  // the match walk's default master
 
 namespace osr
 {
 
 Config config;
 App app;
+
+// The one window. Installed by run_app() before any worker thread exists; every widget write in this
+// file goes through it, on the UI thread.
+RecorderUi* ui = nullptr;
 
 static void log(std::string message)
 {
@@ -385,18 +390,6 @@ static std::string get_ipc_pipeline_name(size_t index)
 
 }  // namespace osr
 
-void logAppend_cb(void* msgPtr)
-{
-  std::string* msgStr = static_cast<std::string*>(msgPtr);
-  osr::app.ui->logDisplay->insert(msgStr->c_str());
-  osr::app.ui->logDisplay->insert("\n");
-  // Delete through the pointer's own type. Deleting the void* it arrived as is
-  // undefined and skips ~std::string, so the string's heap block leaked on every
-  // log line.
-  delete msgStr;
-  return;
-}
-
 // --- the log file -----------------------------------------------------------
 // Every line the operator sees also goes to a FILE. The pane dies with the process, and an incident
 // during a show has to be answerable afterwards - which is impossible from a widget that is gone.
@@ -467,9 +460,10 @@ void logAppend(std::string logMessage)
     }
   }
 
-  auto* logMessageCpy = new std::string;
-  *logMessageCpy = std::move(logMessage);
-  Fl::awake(logAppend_cb, logMessageCpy);
+  // Copy into the window's queue. The adapter owns the copy: a worker thread must never hand a
+  // reference to its own stack to a call that outlives it.
+  if (osr::ui != nullptr)
+    osr::ui->append_log(logMessage);
   return;
 }
 
@@ -511,7 +505,7 @@ static HealthTracker g_health[osr::App::kMaxSources];
 static bool g_health_timer_started = false;
 static const GstClockTime kHealthStale = 2 * GST_SECOND;
 
-static void health_tick_cb(void*)
+static void health_tick_cb()
 {
   if (!osr::app.preview_running.load()) {
     g_health_timer_started = false;  // preview gone: stop the timer, start_preview() re-arms
@@ -556,7 +550,8 @@ static void health_tick_cb(void*)
       }
     }
   }
-  Fl::repeat_timeout(0.5, health_tick_cb);
+  if (osr::ui != nullptr)
+    osr::ui->schedule(0.5, [] { health_tick_cb(); }, false);
 }
 
 static std::string json_escape(const std::string& in)
@@ -653,7 +648,7 @@ static std::string segment_path(size_t i);
 static void write_recording_sidecars(bool final)
 {
   gchar* utc_stop = final ? g_date_time_format_iso8601(g_date_time_new_now_utc()) : nullptr;
-  for (size_t i = 0; i < osr::config.filenames.size(); ++i) {
+  for (size_t i = 0; i < camera_count() && i < osr::App::kMaxSources; ++i) {
     // One label for either kind of camera: a network camera has no GstDevice to ask.
     const std::string device = camera_label(i);
 
@@ -757,18 +752,50 @@ static void begin_recording_session()
   osr::app.watchdog_thread = std::async(std::launch::async, frame_rate_watchdog);
 }
 
-void cb_video_source_select(Fl_Widget* w, void* data)
+// The devices the choosers currently offer, in the order their names were published. The choosers
+// hand back an INDEX (a toolkit must never carry a GstDevice*), and that index is resolved here -
+// the list and the pointers it stands for are the recorder's, not the window's.
+static std::vector<GstDevice*> g_video_devices;
+static std::vector<GstDevice*> g_audio_devices;
+static std::vector<std::string> g_video_names;
+static std::vector<std::string> g_audio_names;
+
+// Publish all three choosers at once: video, audio, and the optional second audio device - whose
+// index 0 is "(none)", because a source keeps its single-track default unless a second is chosen.
+static void publish_devices()
 {
-  auto choice = static_cast<Fl_Choice*>(w);
-  auto device = static_cast<GstDevice*>(data);
-  osr::app.selected_video_device = device;
+  if (osr::ui == nullptr)
+    return;
+  std::vector<std::string> audio2;
+  audio2.reserve(g_audio_names.size() + 1);
+  audio2.emplace_back("(none)");
+  for (const std::string& name : g_audio_names)
+    audio2.push_back(name);
+  osr::ui->set_devices(g_video_names, g_audio_names, audio2);
 }
 
-void cb_audio_source_select(Fl_Widget* w, void* data)
+// A chooser changed. Runs on the UI thread (the adapter calls it from the widget's own callback).
+static void device_selected(osr::DeviceSlot slot, int index)
 {
-  auto choice = static_cast<Fl_Choice*>(w);
-  auto device = static_cast<GstDevice*>(data);
-  osr::app.selected_audio_device = device;
+  switch (slot)
+  {
+    case osr::DeviceSlot::Video:
+      osr::app.selected_video_device =
+          index >= 0 && static_cast<size_t>(index) < g_video_devices.size()
+              ? g_video_devices[static_cast<size_t>(index)] : nullptr;
+      break;
+    case osr::DeviceSlot::Audio:
+      osr::app.selected_audio_device =
+          index >= 0 && static_cast<size_t>(index) < g_audio_devices.size()
+              ? g_audio_devices[static_cast<size_t>(index)] : nullptr;
+      break;
+    case osr::DeviceSlot::Audio2:
+      // 0 is "(none)"; the devices start at 1.
+      osr::app.selected_audio_device_2 =
+          index > 0 && static_cast<size_t>(index - 1) < g_audio_devices.size()
+              ? g_audio_devices[static_cast<size_t>(index - 1)] : nullptr;
+      break;
+  }
 }
 
 // The two helpers dedupe_devices() and refresh_video_sources() call. They are defined further
@@ -890,23 +917,16 @@ static void refresh_video_sources()
   // State what the list holds, so "my card is not in the list" has an answer in the log.
   logAppend(fmt::format("Sources: {} video device(s) offered: {}", devices.size(), offered));
 
-  Fl::lock();
-  // Rebuilt from scratch on every refresh. Appending to a populated chooser is how the list grew a
-  // second copy of every unit on each Refresh, with the older entries' callback data still pointing
-  // at devices from a list the monitor had already replaced.
-  osr::app.ui->video_source_select->clear();
+  g_video_devices = devices;
+  g_video_names.clear();
   osr::app.selected_video_device = devices.empty() ? nullptr : devices.front();
   for (GstDevice* device : devices)
   {
     auto* device_name = gst_device_get_display_name(device);
-    osr::app.ui->video_source_select->add(
-        device_name, 0, (Fl_Callback*)cb_video_source_select, device, 0);
+    g_video_names.emplace_back(device_name != nullptr ? device_name : "?");
     g_free(device_name);
   }
-  if (!devices.empty())
-    osr::app.ui->video_source_select->value(1);  // FLTK counts items from 1
-  Fl::unlock();
-  Fl::awake();
+  publish_devices();
   // g_list_free_full(device_list, (GDestroyNotify)gst_object_unref);
 }
 
@@ -954,12 +974,6 @@ static std::string alsa_card_key(GstStructure* props)
 // selected in the list. Built in code because the .fl cannot be regenerated here (no fluid on the
 // build hosts) - the .fl's single chooser stays slot 1, so the existing workflow is unchanged and
 // the list grows beside it.
-static Fl_Choice* g_audio_select_2 = nullptr;
-
-static void cb_audio_source_select_2(Fl_Widget*, void* data)
-{
-  osr::app.selected_audio_device_2 = static_cast<GstDevice*>(data);
-}
 
 // The device source the operator has selected in the list; kNoSourceSelected when the selection is a
 // JXS camera (which carries its own audio) or nothing is selected.
@@ -967,13 +981,13 @@ static constexpr size_t kNoSourceSelected = static_cast<size_t>(-1);
 
 static size_t selected_device_source_index()
 {
-  const int row = osr::app.ui->browser_source_list->value();
-  if (row <= 0 || static_cast<size_t>(row) > osr::config.video_sources.size())
+  const int row = osr::ui != nullptr ? osr::ui->selected_source() : -1;
+  if (row < 0 || static_cast<size_t>(row) >= osr::config.video_sources.size())
     return kNoSourceSelected;
-  return static_cast<size_t>(row - 1);
+  return static_cast<size_t>(row);
 }
 
-static void cb_add_audio_device(Fl_Button*, void*)
+static void add_audio_device_action()
 {
   const size_t index = selected_device_source_index();
   if (index == kNoSourceSelected)
@@ -997,7 +1011,7 @@ static void cb_add_audio_device(Fl_Button*, void*)
   update_source_list();
 }
 
-static void cb_drop_audio_device(Fl_Button*, void*)
+static void drop_audio_device_action()
 {
   const size_t index = selected_device_source_index();
   if (index == kNoSourceSelected || osr::config.audio_sources[index].empty())
@@ -1007,22 +1021,6 @@ static void cb_drop_audio_device(Fl_Button*, void*)
   }
   osr::config.audio_sources[index].pop_back();
   update_source_list();
-}
-
-// Placed in the Recording Settings group's free corner (the .fl's widget positions are absolute).
-static void build_audio_device_widgets(UserInterface* ui)
-{
-  g_audio_select_2 = new Fl_Choice(119, 265, 225, 20, "Audio 2");
-  g_audio_select_2->down_box(FL_BORDER_BOX);
-  ui->main_window->add(g_audio_select_2);
-
-  auto* add = new Fl_Button(119, 290, 105, 20, "Add Audio");
-  add->callback((Fl_Callback*)cb_add_audio_device);
-  ui->main_window->add(add);
-
-  auto* drop = new Fl_Button(240, 290, 105, 20, "Drop Audio");
-  drop->callback((Fl_Callback*)cb_drop_audio_device);
-  ui->main_window->add(drop);
 }
 
 // A card PipeWire exposes as its SPLIT inputs (HiFi Mic 1 / Mic 2) also exposes the raw interleaved
@@ -1077,38 +1075,19 @@ static void refresh_audio_sources()
   }
   logAppend(fmt::format("Sources: {} audio device(s) offered: {}", devices.size(), offered));
 
-  Fl::lock();
-  // Rebuilt from scratch on every refresh, for the same reason as the video list: appending to a
-  // populated chooser duplicated every unit on each Refresh.
-  osr::app.ui->audio_source_select->clear();
+  g_audio_devices = devices;
+  g_audio_names.clear();
   osr::app.selected_audio_device = devices.empty() ? nullptr : devices.front();
+  // Slot 2 starts at "(none)": a source keeps its single-track default unless the operator picks a
+  // second device here.
+  osr::app.selected_audio_device_2 = nullptr;
   for (GstDevice* device : devices)
   {
     auto* device_name = gst_device_get_display_name(device);
-    osr::app.ui->audio_source_select->add(
-        device_name, 0, (Fl_Callback*)cb_audio_source_select, device, 0);
+    g_audio_names.emplace_back(device_name != nullptr ? device_name : "?");
     g_free(device_name);
   }
-  if (!devices.empty())
-    osr::app.ui->audio_source_select->value(1);  // FLTK counts items from 1
-
-  if (g_audio_select_2 != nullptr)
-  {
-    // Slot 2 starts at "(none)": a source keeps its single-track default unless the operator picks
-    // a second device here.
-    g_audio_select_2->clear();
-    g_audio_select_2->add("(none)", 0, (Fl_Callback*)cb_audio_source_select_2, (void*)nullptr, 0);
-    for (GstDevice* device : devices)
-    {
-      auto* device_name = gst_device_get_display_name(device);
-      g_audio_select_2->add(device_name, 0, (Fl_Callback*)cb_audio_source_select_2, device, 0);
-      g_free(device_name);
-    }
-    g_audio_select_2->value(1);
-    osr::app.selected_audio_device_2 = nullptr;
-  }
-  Fl::unlock();
-  Fl::awake();
+  publish_devices();
   // g_list_free_full(device_list, (GDestroyNotify)gst_object_unref);
 }
 
@@ -1135,22 +1114,14 @@ static void* findDevices()
   // Bring back the operator's last session, and say where this process logs: both answer "where was I"
   // and "where do I look afterwards".
   load_session();
+  if (osr::config.root.empty())
+    osr::config.root = default_take_root();
   logAppend(fmt::format("Log: {}", log_file_path()));
 
   return NULL;
 }
 
-static void initUi()
-{
-  osr::app.ui = new UserInterface;
-  osr::app.ui->logDisplay->buffer(new Fl_Text_Buffer);
-  build_audio_device_widgets(osr::app.ui);
-  // show() takes (int argc, char** argv): 0 is "no arguments to parse". NULL is a
-  // pointer constant and does not belong in the int parameter.
-  osr::app.ui->show(0, nullptr);
-}
-
-void refresh_sources_cb(Fl_Button*, void*)
+static void refresh_sources_action()
 {
   refresh_video_sources();
   refresh_audio_sources();
@@ -1323,14 +1294,17 @@ static bool source_audio(size_t i)
 // tab-separated on purpose: this file is written and read by this code alone, and a text format that
 // can be read with `cat` beats a half-written parser for a struct we would have to serialise anyway.
 //
-//   v	2
+//   v	3
+//   root	<the take's folder and name>
 //   codec	<dnxhr|prores>
 //   quality	<low|medium|high>
-//   device	<capture node>	<audio identity>[|<audio identity>...]	<filename>
-//   jxs	<host>	<api_port>	<name>	<transport>	<group>	<group_index>	<port>	<mode>	<audio>	<filename>
+//   device	<capture node>	<audio identity>[|<audio identity>...]	<label>
+//   jxs	<host>	<api_port>	<name>	<transport>	<group>	<group_index>	<port>	<mode>	<audio>	<label>
 //
 // The device line's audio field is '-' when the source has no audio. A v1 file's device line has a
-// single identity and no '|', which loads as a one-element list (see audio_routing.h).
+// single identity and no '|', which loads as a one-element list (see audio_routing.h). A v1 or v2
+// file's last field is a whole file name and loads as root + label (see session_conf.h); every save
+// writes v3.
 //
 // Sources are restored by IDENTITY, never by index: /dev/videoN renumbers across reboots and a
 // restarted monitor hands back different objects. A source that is not present is reported and left
@@ -1345,19 +1319,28 @@ static std::string session_file_path()
   return fmt::format("{}/session.conf", dir);
 }
 
-static std::vector<std::string> split_tabs(const std::string& line)
+// Where a take writes when the session does not say: the operator's Videos folder, under the
+// moment it started, so a first take never lands in the program's own directory.
+static std::string default_take_root()
 {
-  std::vector<std::string> fields;
-  size_t start = 0;
-  while (true)
-  {
-    const size_t tab = line.find('\t', start);
-    fields.push_back(line.substr(start, tab == std::string::npos ? std::string::npos : tab - start));
-    if (tab == std::string::npos)
-      break;
-    start = tab + 1;
-  }
-  return fields;
+  const gchar* videos = g_get_user_special_dir(G_USER_DIRECTORY_VIDEOS);
+  const gchar* home = g_get_home_dir();
+  const std::string dir = videos != nullptr ? videos : fmt::format("{}/Videos", home ? home : ".");
+  GDateTime* now = g_date_time_new_now_local();
+  gchar* stamp = g_date_time_format(now, "%Y-%m-%d_%H%M%S");
+  const std::string root = fmt::format("{}/OSR_{}", dir, stamp != nullptr ? stamp : "take");
+  g_free(stamp);
+  g_date_time_unref(now);
+  return root;
+}
+
+// The take's files go in its own folder, which is the root's directory: made once, before the space
+// check looks at it and before a file is reserved there.
+static void ensure_take_folder()
+{
+  const auto slash = osr::config.root.find_last_of("/\\");
+  if (slash != std::string::npos && slash > 0)
+    g_mkdir_with_parents(osr::config.root.substr(0, slash).c_str(), 0755);
 }
 
 // How an audio device is written down and looked for again: the node's name is stable, the ALSA path
@@ -1418,22 +1401,24 @@ static GstDevice* find_audio_device_by_identity(const std::string& identity)
   return found;
 }
 
+// A source's label as it is written to the session: the operator's own when there is one.
+static std::string source_label(size_t i)
+{
+  return i < osr::config.labels.size() && !osr::config.labels[i].empty()
+             ? osr::config.labels[i]
+             : fmt::format("cam{}", i);
+}
+
 static void save_session()
 {
-  std::ofstream out(session_file_path(), std::ios::trunc);
-  if (!out.is_open())
-    return;
-
-  out << "v\t" << osr::kSessionVersion << "\n";
-  out << "codec\t"
-      << (osr::config.codec == osr::Codec::DNxHR
-              ? "dnxhr"
-              : osr::config.codec == osr::Codec::ProRes ? "prores" : "htj2k")
-      << "\n";
-  out << "quality\t"
-      << (osr::config.quality == osr::Quality::Low ? "low"
-          : osr::config.quality == osr::Quality::Medium ? "medium" : "high")
-      << "\n";
+  osr::SessionConf conf;
+  conf.root = osr::config.root;
+  conf.codec = osr::config.codec == osr::Codec::DNxHR     ? "dnxhr"
+               : osr::config.codec == osr::Codec::ProRes ? "prores"
+                                                         : "htj2k";
+  conf.quality = osr::config.quality == osr::Quality::Low     ? "low"
+                 : osr::config.quality == osr::Quality::Medium ? "medium"
+                                                              : "high";
 
   for (size_t i = 0; i < osr::config.video_sources.size(); ++i)
   {
@@ -1448,23 +1433,36 @@ static void save_session()
     line.node = node;
     for (GstDevice* audio : audio_devices_of(i))
       line.audio.push_back(audio_device_identity(audio));
-    line.filename = i < osr::config.filenames.size() ? osr::config.filenames[i] : std::string{};
-    out << osr::session_device_line(line) << "\n";
+    line.filename = source_label(i);
+    conf.sources.push_back({osr::split_fields(osr::session_device_line(line))});
   }
 
   for (size_t j = 0; j < osr::config.jxs_cameras.size(); ++j)
   {
     const osr::JxsCamera& cam = osr::config.jxs_cameras[j];
     const size_t slot = osr::config.video_sources.size() + j;
-    const std::string filename = slot < osr::config.filenames.size() ? osr::config.filenames[slot] : std::string{};
-    out << "jxs\t" << cam.host << "\t" << cam.api_port << "\t" << cam.name << "\t"
-        << (cam.transport == osr::JxsTransport::Multicast ? "multicast" : "unicast") << "\t"
-        << cam.group << "\t" << cam.group_index << "\t" << cam.port << "\t"
-        << (cam.mode == osr::JxsRecordMode::Passthrough ? "passthrough"
-            : cam.mode == osr::JxsRecordMode::ToMkv ? "tomkv" : "encode")
-        << "\t" << (cam.audio ? 1 : 0) << "\t" << filename << "\n";
+    const std::string label = source_label(slot);
+    const std::vector<std::string> fields = {
+        "jxs",
+        cam.host,
+        cam.api_port,
+        cam.name,
+        cam.transport == osr::JxsTransport::Multicast ? "multicast" : "unicast",
+        cam.group,
+        std::to_string(cam.group_index),
+        std::to_string(cam.port),
+        cam.mode == osr::JxsRecordMode::Passthrough ? "passthrough"
+        : cam.mode == osr::JxsRecordMode::ToMkv    ? "tomkv"
+                                                   : "encode",
+        cam.audio ? "1" : "0",
+        label};
+    conf.sources.push_back({fields});
   }
-  out.close();
+
+  std::ofstream out(session_file_path(), std::ios::trunc);
+  if (!out.is_open())
+    return;
+  out << osr::format_session_conf(conf);
 }
 
 static void load_session()
@@ -1473,26 +1471,29 @@ static void load_session()
   if (!in.is_open())
     return;
 
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const osr::SessionConf conf = osr::parse_session_conf(text);
+
+  // A v1/v2 file's per-source paths arrive here already split into a root and labels.
+  if (!conf.root.empty())
+    osr::config.root = conf.root;
+  osr::config.codec = (conf.codec == "prores") ? osr::Codec::ProRes
+                      : (conf.codec == "htj2k") ? osr::Codec::HTJ2K
+                                                : osr::Codec::DNxHR;
+  osr::config.quality = (conf.quality == "low")      ? osr::Quality::Low
+                        : (conf.quality == "medium") ? osr::Quality::Medium
+                                                     : osr::Quality::High;
+
   size_t restored = 0;
   size_t missing = 0;
-  std::string line;
-  while (std::getline(in, line))
+  for (const osr::SessionSource& source : conf.sources)
   {
-    if (line.empty() || line[0] == '#')
-      continue;
-    const std::vector<std::string> f = split_tabs(line);
-    if (f.empty())
-      continue;
+    const std::vector<std::string>& f = source.fields;
+    const std::string label = source.label().empty()
+                                  ? fmt::format("cam{}", osr::config.labels.size())
+                                  : source.label();
 
-    if (f[0] == "codec" && f.size() > 1)
-      osr::config.codec = (f[1] == "prores") ? osr::Codec::ProRes
-                          : (f[1] == "htj2k") ? osr::Codec::HTJ2K
-                                              : osr::Codec::DNxHR;
-    else if (f[0] == "quality" && f.size() > 1)
-      osr::config.quality = (f[1] == "low") ? osr::Quality::Low
-                            : (f[1] == "medium") ? osr::Quality::Medium
-                                                 : osr::Quality::High;
-    else if (f[0] == "device" && f.size() >= 4)
+    if (source.is_device() && f.size() >= 4)
     {
       GstDevice* video = find_video_device_by_capture_node(f[1]);
       if (video == nullptr)
@@ -1514,12 +1515,10 @@ static void load_session()
         audio.push_back(device);
       }
       osr::config.audio_sources.push_back(audio);
-      osr::config.filenames.push_back(f[3].empty()
-                                          ? fmt::format("cam{}", osr::config.filenames.size())
-                                          : f[3]);
+      osr::config.labels.push_back(label);
       ++restored;
     }
-    else if (f[0] == "jxs" && f.size() >= 11)
+    else if (source.is_jxs() && f.size() >= 11)
     {
       osr::JxsCamera cam;
       cam.host = f[1];
@@ -1534,9 +1533,7 @@ static void load_session()
                                         : osr::JxsRecordMode::Encode;
       cam.audio = f[9] == "1";
       osr::config.jxs_cameras.push_back(cam);
-      osr::config.filenames.push_back(f[10].empty()
-                                          ? fmt::format("cam{}", osr::config.filenames.size())
-                                          : f[10]);
+      osr::config.labels.push_back(label);
       ++restored;
     }
   }
@@ -1608,13 +1605,13 @@ static bool disk_guard_for_take()
   const double bytes_per_sec_per_camera = estimated_bytes_per_frame() * osr::config.v_framerate;
   const double gb_per_hour = bytes_per_sec_per_camera * 3600.0 * static_cast<double>(cameras) / 1e9;
 
+  // The take's own folder: the root names the folder and the file, so the root's directory is the
+  // filesystem the take grows on.
   std::string dir = ".";
-  if (!osr::config.filenames.empty() && !osr::config.filenames[0].empty())
   {
-    const std::string& file = osr::config.filenames[0];
-    const auto slash = file.find_last_of("/\\");
-    if (slash != std::string::npos)
-      dir = file.substr(0, slash);
+    const auto slash = osr::config.root.find_last_of("/\\");
+    if (slash != std::string::npos && slash > 0)
+      dir = osr::config.root.substr(0, slash);
   }
 
   unsigned long long free_bytes = 0;
@@ -1653,17 +1650,16 @@ static int g_camera_set_generation = 0;
 
 static void update_source_list()
 {
-  // Every camera needs a filename: it is what names its take, and a slot without one cannot record.
+  // Every camera needs a label: it is what marks its file, and a slot without one cannot record.
   // The vector is kept aligned with the camera set here, at the one place the set changes, so a
   // camera added by either path (device or JXS) can never end up with no name.
-  while (osr::config.filenames.size() < camera_count())
-    osr::config.filenames.emplace_back(fmt::format("cam{}", osr::config.filenames.size()));
+  while (osr::config.labels.size() < camera_count())
+    osr::config.labels.emplace_back(fmt::format("cam{}", osr::config.labels.size()));
   // The camera set moved, so any preview tiles built from the old one are stale.
   ++g_camera_set_generation;
 
-  Fl::lock();
-  const int keep = osr::app.ui->browser_source_list->value();
-  osr::app.ui->browser_source_list->clear();
+  std::vector<std::string> lines;
+  const int keep = osr::ui != nullptr ? osr::ui->selected_source() : -1;
   for (size_t i = 0; i < camera_count(); ++i) {
     // A network camera has no GstDevice and no device audio: its label and its audio
     // are its own. One line per slot, whatever kind of camera it is.
@@ -1687,15 +1683,17 @@ static void update_source_list()
           audio_name = tracks;
       }
     }
-    auto display_text = fmt::format("{} / {} -> {}",
-                                    video_name, audio_name, osr::config.filenames[i]);
-    osr::app.ui->browser_source_list->add(display_text.c_str());
+    lines.push_back(fmt::format("{} / {} -> {}", video_name, audio_name, source_label(i)));
   }
-  // Adding or dropping an audio track rewrites this list, so keep the operator's selection.
-  if (keep > 0 && keep <= osr::app.ui->browser_source_list->size())
-    osr::app.ui->browser_source_list->select(keep);
-  Fl::unlock();
-  Fl::awake();
+  if (osr::ui != nullptr)
+  {
+    // Rebuilt from scratch: the roster and the selection it holds are the window's, and the one
+    // place the camera set changes is here.
+    osr::ui->set_sources(lines);
+    // Adding or dropping an audio track rewrites this list, so keep the operator's selection.
+    if (keep >= 0 && static_cast<size_t>(keep) < lines.size())
+      osr::ui->select_source(keep);
+  }
 
   // The camera set changed, so the session on disk is re-written here - the one place every add and
   // remove passes through.
@@ -1727,25 +1725,6 @@ static std::string jxs_base_url(size_t i)
   return fmt::format("http://{}:{}", cam.host, cam.api_port);
 }
 
-// window lifetime is the window's own: these are small, opened on demand and reused.
-struct JxsCamUi
-{
-  Fl_Window* win = nullptr;
-  Fl_Browser* found = nullptr;
-  Fl_Input* host = nullptr;
-  Fl_Input* api = nullptr;
-  Fl_Input* name = nullptr;
-  // Multicast: the transport selector plus the group block/index. The group is
-  // ONE fixed port for every camera, so there is no per-camera port field here.
-  Fl_Choice* transport = nullptr;
-  Fl_Input* group_base = nullptr;
-  Fl_Input* group_index = nullptr;
-  std::atomic_bool scanning{false};
-  jxs_discovered_camera_t results[JXS_DISC_MAX_CAMERAS];
-  int n_results = 0;
-};
-static JxsCamUi* g_jxs_ui = nullptr;
-
 // Multicast group for a camera: "<base>.<index>". base empty -> the shared
 // JC_GROUP_BASE_DEFAULT (239.1.1). Derived from the SAME jxs_controls.* the OBS
 // plugin uses, so the two consumers can never disagree. See docs/multicast-mode.md.
@@ -1755,63 +1734,6 @@ static std::string jxs_group_addr(const std::string& base, int idx)
   if (!jc_group_addr(base.empty() ? nullptr : base.c_str(), idx, out, sizeof out))
     snprintf(out, sizeof out, "%s.%d", JC_GROUP_BASE_DEFAULT, JC_GROUP_INDEX_DEFAULT);
   return out;
-}
-static Fl_Window* g_jxs_controls_win = nullptr;
-
-static void jxs_scan_results_cb(void*);
-
-// Run the browse off the UI thread: jxs_discovery_scan() blocks for its window, and a
-// frozen UI is not an acceptable way to look for cameras.
-static void* jxs_scan_thread(void*)
-{
-  JxsCamUi* ui = g_jxs_ui;
-  ui->n_results = jxs_discovery_scan(ui->results, JXS_DISC_MAX_CAMERAS, 1500);
-  ui->scanning.store(false);
-  Fl::awake(jxs_scan_results_cb, ui);
-  return nullptr;
-}
-
-static void jxs_scan_results_cb(void* data)
-{
-  JxsCamUi* ui = static_cast<JxsCamUi*>(data);
-  ui->found->clear();
-  for (int k = 0; k < ui->n_results; ++k) {
-    const jxs_discovered_camera_t& c = ui->results[k];
-    if (c.address[0] == '\0')
-      continue;  // an advertisement with no A record is not usable
-    ui->found->add(fmt::format("{} | {} | api {} | {} {}", 
-                               c.name[0] ? c.name : c.instance, c.address,
-                               c.api_port, c.codec, c.resolution).c_str());
-  }
-  if (ui->n_results == 0)
-    ui->found->add("(no cameras answered - type an address below)");
-  logAppend(fmt::format("JXS discovery: {} camera(s)", ui->n_results));
-}
-
-static void jxs_found_pick_cb(Fl_Widget* w, void*)
-{
-  Fl_Browser* b = static_cast<Fl_Browser*>(w);
-  const int v = b->value() - 1;
-  if (!g_jxs_ui || v < 0 || v >= g_jxs_ui->n_results)
-    return;
-  const jxs_discovered_camera_t& c = g_jxs_ui->results[v];
-  // The A-record address, never a re-resolved .local name: the name can answer with an
-  // unreachable global IPv6 first.
-  g_jxs_ui->host->value(c.address);
-  g_jxs_ui->api->value(c.api_port);
-  g_jxs_ui->name->value(c.name[0] ? c.name : c.instance);
-}
-
-static void jxs_scan_clicked_cb(Fl_Button*, void*)
-{
-  if (!g_jxs_ui || g_jxs_ui->scanning.load())
-    return;
-  g_jxs_ui->scanning.store(true);
-  g_jxs_ui->found->clear();
-  g_jxs_ui->found->add("scanning _obr-cam._udp ...");
-  pthread_t t;
-  pthread_create(&t, nullptr, jxs_scan_thread, nullptr);
-  pthread_detach(t);
 }
 
 // This host's address on the CAMERA's subnet, found the way the OBS plugin finds
@@ -1890,56 +1812,55 @@ static int make_multicast_socket(const std::string& group, uint16_t port)
   return fd;
 }
 
-static void jxs_add_camera_cb(Fl_Button*, void*)
+namespace osr
 {
-  if (!g_jxs_ui)
-    return;
-  const char* host = g_jxs_ui->host->value();
-  if (!host || *host == '\0') {
+
+// Add a network camera. This is the whole of what the old "Add camera" button did apart from
+// reading its widgets: derive the transport channel, ask the camera whether its stream carries
+// audio, give it a label, write the session, then steer it at this host. The dialogs that gather
+// the fields are the FLTK build's operator console (fltk_jxs_panes.cpp); the camera is the
+// recorder's.
+void add_jxs_camera(const JxsCameraSpec& spec)
+{
+  if (spec.host.empty())
+  {
     logAppend("Error: enter the camera's address before adding it.");
     return;
   }
-  osr::JxsCamera cam;
-  cam.host = host;
-  // The node's control API default is 8080; a typed-in address (no scan) has no
-  // api_port, and without one the camera can never be steered to this recorder -
-  // the "added but no video ever arrives" failure. Default it, and store it, so
-  // the steer and the controls pane both work for typed addresses.
-  cam.api_port = g_jxs_ui->api->value() && *(g_jxs_ui->api->value())
-                     ? g_jxs_ui->api->value()
-                     : "8080";
-  cam.name = g_jxs_ui->name->value() ? g_jxs_ui->name->value() : "";
+  JxsCamera cam;
+  cam.host = spec.host;
+  // The node's control API default is 8080; a typed-in address (no scan) has no api_port, and
+  // without one the camera can never be steered to this recorder - the "added but no video ever
+  // arrives" failure. Default it, and store it, so the steer and the controls pane both work for
+  // typed addresses.
+  cam.api_port = spec.api_port.empty() ? "8080" : spec.api_port;
+  cam.name = spec.name;
+  cam.transport = spec.transport;
 
-  // Transport. Unicast: one port per camera (first free from 5001), exactly as
-  // before. Multicast: ONE fixed port for every camera, each camera on its own
-  // GROUP derived by incrementing the base block - which is what IGMP snooping
-  // acts on. See docs/multicast-mode.md.
-  cam.transport = (g_jxs_ui->transport && g_jxs_ui->transport->value() == 1)
-                      ? osr::JxsTransport::Multicast
-                      : osr::JxsTransport::Unicast;
-  if (cam.transport == osr::JxsTransport::Multicast) {
-    const std::string base = g_jxs_ui->group_base && g_jxs_ui->group_base->value() &&
-                                     *g_jxs_ui->group_base->value()
-                                 ? g_jxs_ui->group_base->value()
-                                 : JC_GROUP_BASE_DEFAULT;
-    // The index is a config: honour a typed value; otherwise auto-assign from
-    // the groups the LAN already reports (read-only), keeping this camera's own
-    // group when a scan found it.
-    bool have_index = g_jxs_ui->group_index && g_jxs_ui->group_index->value() &&
-                      *g_jxs_ui->group_index->value();
-    int idx = have_index ? atoi(g_jxs_ui->group_index->value())
-                         : JC_GROUP_INDEX_DEFAULT;
-    if (!have_index) {
+  // Transport. Unicast: one port per camera (first free from 5001), exactly as before. Multicast:
+  // ONE fixed port for every camera, each camera on its own GROUP derived by incrementing the base
+  // block - which is what IGMP snooping acts on. See docs/multicast-mode.md.
+  if (cam.transport == JxsTransport::Multicast)
+  {
+    const std::string base = spec.group_base.empty() ? JC_GROUP_BASE_DEFAULT : spec.group_base;
+    // The index is a config: honour a typed value; otherwise auto-assign from the groups the LAN
+    // already reports (read-only), keeping this camera's own group when a scan found it.
+    const bool have_index = !spec.group_index.empty();
+    int idx = have_index ? atoi(spec.group_index.c_str()) : JC_GROUP_INDEX_DEFAULT;
+    if (!have_index)
+    {
       jc_cam_endpoint_t eps[JXS_DISC_MAX_CAMERAS];
       int n = 0;
       const char* self = "";
-      for (int r = 0; r < g_jxs_ui->n_results && n < JXS_DISC_MAX_CAMERAS; ++r) {
-        const jxs_discovered_camera_t& c = g_jxs_ui->results[r];
-        if (!c.address[0]) continue;
-        snprintf(eps[n].instance, sizeof eps[n].instance, "%s", c.instance);
-        snprintf(eps[n].address, sizeof eps[n].address, "%s", c.address);
-        snprintf(eps[n].api_port, sizeof eps[n].api_port, "%s", c.api_port);
-        if (strcmp(c.address, cam.host.c_str()) == 0) self = eps[n].instance;
+      for (const JxsDiscovered& c : spec.discovered)
+      {
+        if (c.address.empty() || n >= JXS_DISC_MAX_CAMERAS)
+          continue;
+        snprintf(eps[n].instance, sizeof eps[n].instance, "%s", c.instance.c_str());
+        snprintf(eps[n].address, sizeof eps[n].address, "%s", c.address.c_str());
+        snprintf(eps[n].api_port, sizeof eps[n].api_port, "%s", c.api_port.c_str());
+        if (c.address == cam.host)
+          self = eps[n].instance;
         n++;
       }
       jc_autopick_group_index(base.c_str(), eps, n, self, nullptr, &idx);
@@ -1947,220 +1868,106 @@ static void jxs_add_camera_cb(Fl_Button*, void*)
     cam.port = JC_MCAST_DEFAULT_PORT;  // shared by every camera: NOT per camera
     cam.group_index = idx;
     cam.group = jxs_group_addr(base, idx);
-  } else {
-    // Every JXS camera gets its OWN receive port on this recorder. The port is
-    // derived, never typed: the first free port from 5001, and the steer below
-    // tells the camera to send to exactly that port. Two cameras on the same port
-    // both bind the same udpsrc (SO_REUSEADDR) and silently starve each other -
-    // that is a source "added but never showing" in one line.
+  }
+  else
+  {
+    // Every JXS camera gets its OWN receive port on this recorder. The port is derived, never
+    // typed: the first free port from 5001, and the steer below tells the camera to send to exactly
+    // that port. Two cameras on the same port both bind the same udpsrc (SO_REUSEADDR) and silently
+    // starve each other - that is a source "added but never showing" in one line.
     cam.port = 5001;
-    for (const auto& other : osr::config.jxs_cameras) {
-      if (other.transport == osr::JxsTransport::Unicast && other.port >= cam.port)
+    for (const auto& other : config.jxs_cameras)
+    {
+      if (other.transport == JxsTransport::Unicast && other.port >= cam.port)
         cam.port = other.port + 1;
     }
   }
-  // Does this camera's stream actually carry the ST 302M audio elementary stream?
-  // Ask the node, do NOT assume: a video-only camera wired into the preview's
-  // audiomixer never delivers, and a silent mixer input blocks the WHOLE preview
-  // from prerolling (checkerboard tiles + a Stop that wedges the UI thread). The
-  // default in JxsCamera is true, so a camera that never answers must NOT stay
-  // audio-claimed - unreachable here means video-only, and the preview/record
-  // pipelines are built from what the stream reports, not from a guess.
+
+  // Does this camera's stream actually carry the ST 302M audio elementary stream? Ask the node, do
+  // NOT assume: a video-only camera wired into the preview's audiomixer never delivers, and a silent
+  // mixer input blocks the WHOLE preview from prerolling (checkerboard tiles + a Stop that wedges
+  // the UI thread). The default in JxsCamera is true, so a camera that never answers must NOT stay
+  // audio-claimed - unreachable here means video-only, and the preview/record pipelines are built
+  // from what the stream reports, not from a guess.
   {
     const std::string url = fmt::format("http://{}:{}", cam.host, cam.api_port);
     bool has_audio = false;
     jc_node_status_audio(url.c_str(), &has_audio);
     cam.audio = has_audio;
-    logAppend(fmt::format("JXS camera {}: stream audio {} ({})",
-                          cam.host, has_audio ? "present" : "absent", url));
+    logAppend(fmt::format("JXS camera {}: stream audio {} ({})", cam.host,
+                          has_audio ? "present" : "absent", url));
   }
 
-  // The filename the recording uses. The operator's filename field wins when set; the
-  // camera's own label is the fallback, so a take is never blocked on typing one.
-  const char* fn = osr::app.ui->filename_input->value();
-  std::string base = (fn && *fn) ? fn
-                                 : (cam.name.empty() ? fmt::format("jxs_{}", cam.host)
-                                                     : cam.name);
-  osr::config.jxs_cameras.push_back(cam);
-  osr::config.filenames.push_back(base);
+  // The label this camera's files carry. The operator's field wins when set; the camera's own name
+  // is the fallback, so a take is never blocked on typing one.
+  const std::string typed = ui != nullptr ? ui->filename() : std::string();
+  std::string label = !typed.empty()
+                          ? typed
+                          : (cam.name.empty() ? fmt::format("jxs_{}", cam.host) : cam.name);
+  config.jxs_cameras.push_back(cam);
+  config.labels.push_back(label);
   // The new camera's slot must not inherit a previous camera's measured range - and adding shifts
   // nothing here, but removal later will, so every slot's answer is dropped whenever the set moves.
   reset_jxs_declared_ranges();
-  osr::app.ui->filename_input->value("");
+  if (ui != nullptr)
+    ui->set_filename("");
   update_source_list();
-  const std::string chan = cam.transport == osr::JxsTransport::Multicast
+  const std::string chan = cam.transport == JxsTransport::Multicast
                                ? cam.group
                                : fmt::format("{}:{}", cam.host, cam.port);
-  logAppend(fmt::format("JXS camera added: {} ({} {}) (slot {} of {})",
-                        cam.host,
-                        cam.transport == osr::JxsTransport::Multicast ? "multicast" : "unicast",
-                        chan,
-                        osr::config.jxs_cameras.size() - 1 + osr::config.video_sources.size(),
+  logAppend(fmt::format("JXS camera added: {} ({} {}) (slot {} of {})", cam.host,
+                        cam.transport == JxsTransport::Multicast ? "multicast" : "unicast", chan,
+                        config.jxs_cameras.size() - 1 + config.video_sources.size(),
                         camera_count()));
 
-  // A camera that was just selected must send its stream to THIS machine, or the
-  // preview and every recording of it stay black - the operator picked it, so
-  // "point it at me" is the intent, not a surprise. The dest is DERIVED, never
-  // typed, exactly as the OBS plugin does: multicast -> the camera's GROUP on the
-  // one shared port; unicast -> this host's address on the camera's subnet and the
-  // camera's own port. Each camera has a distinct channel either way (a group in
-  // multicast, a port in unicast), so one recorder serves several cameras without
-  // their sockets fighting for the same datagrams.
+  // A camera that was just selected must send its stream to THIS machine, or the preview and every
+  // recording of it stay black - the operator picked it, so "point it at me" is the intent, not a
+  // surprise. The dest is DERIVED, never typed, exactly as the OBS plugin does: multicast -> the
+  // camera's GROUP on the one shared port; unicast -> this host's address on the camera's subnet and
+  // the camera's own port. Each camera has a distinct channel either way (a group in multicast, a
+  // port in unicast), so one recorder serves several cameras without their sockets fighting for the
+  // same datagrams.
   {
     const std::string url = fmt::format("http://{}:{}", cam.host, cam.api_port);
     const std::string port_str = fmt::format("{}", cam.port);
-    const bool multicast = cam.transport == osr::JxsTransport::Multicast;
+    const bool multicast = cam.transport == JxsTransport::Multicast;
     const std::string dest = multicast ? cam.group : local_addr_toward(cam.host);
     char resp[JC_TEXT_MAX] = {0};
     char err[JC_ERR_MAX] = {0};
-    if (dest.empty()) {
+    if (dest.empty())
+    {
       logAppend(fmt::format(
           "JXS camera {}: could not determine this host's address toward it - "
           "set its destination in the Controls pane instead.", cam.host));
-    } else if ([&] {
-                 jc_stream_cfg_t cfg = {0};
-                 cfg.dest = dest.c_str();
-                 cfg.port = port_str.c_str();
-                 // The recorder owns this camera's audio intent: assert it with the destination, so a
-                 // camera whose audio was left off (or reset) comes back with the take's setting.
-                 cfg.audio = cam.audio ? 1 : 0;
-                 return jc_node_configure_stream(url.c_str(), &cfg, resp, sizeof resp, err, sizeof err);
-               }()) {
-      logAppend(fmt::format("JXS camera {} steered to {}{} (its stream restarts)",
-                            cam.host, dest,
+    }
+    else if ([&] {
+               jc_stream_cfg_t cfg = {0};
+               cfg.dest = dest.c_str();
+               cfg.port = port_str.c_str();
+               // The recorder owns this camera's audio intent: assert it with the destination, so a
+               // camera whose audio was left off (or reset) comes back with the take's setting.
+               cfg.audio = cam.audio ? 1 : 0;
+               return jc_node_configure_stream(url.c_str(), &cfg, resp, sizeof resp, err, sizeof err);
+             }())
+    {
+      logAppend(fmt::format("JXS camera {} steered to {}{} (its stream restarts)", cam.host, dest,
                             multicast ? "" : fmt::format(":{}", cam.port)));
-    } else {
-      logAppend(fmt::format("JXS camera {}: could not steer its destination - {}",
-                            cam.host, err));
+    }
+    else
+    {
+      logAppend(fmt::format("JXS camera {}: could not steer its destination - {}", cam.host, err));
     }
   }
 }
 
-void btn_jxs_cameras_cb(Fl_Button*, void*)
-{
-  if (!g_jxs_ui) {
-    g_jxs_ui = new JxsCamUi;
-    g_jxs_ui->win = new Fl_Window(560, 335, "JPEG XS cameras");
-    new Fl_Box(15, 10, 530, 20, "Find cameras on the LAN, or type an address");
-    g_jxs_ui->found = new Fl_Browser(15, 35, 530, 130);
-    g_jxs_ui->found->type(FL_HOLD_BROWSER);
-    g_jxs_ui->found->callback(jxs_found_pick_cb);
-    Fl_Button* scan = new Fl_Button(15, 175, 120, 25, "Scan");
-    scan->callback((Fl_Callback*)jxs_scan_clicked_cb);
-    new Fl_Box(150, 175, 395, 25, "(discovery is a convenience - typing works without it)");
-    g_jxs_ui->host = new Fl_Input(95, 210, 200, 25, "Address");
-    g_jxs_ui->api = new Fl_Input(370, 210, 100, 25, "API port");
-    g_jxs_ui->name = new Fl_Input(95, 245, 200, 25, "Label");
-    // Transport: unicast (one port per camera, the classic path) or multicast
-    // (ONE fixed port for every camera, separated by GROUP). See docs/multicast-mode.md.
-    g_jxs_ui->transport = new Fl_Choice(95, 275, 200, 25, "Transport");
-    g_jxs_ui->transport->add("Unicast|Multicast");
-    g_jxs_ui->transport->value(0);
-    g_jxs_ui->group_base = new Fl_Input(95, 305, 110, 25, "Group base");
-    g_jxs_ui->group_base->value(JC_GROUP_BASE_DEFAULT);
-    g_jxs_ui->group_index = new Fl_Input(300, 305, 60, 25, "index");
-    g_jxs_ui->group_index->tooltip(
-        "Multicast only. Blank = auto-assign the lowest free index from the LAN.");
-    Fl_Button* add = new Fl_Button(370, 245, 100, 25, "Add camera");
-    add->callback((Fl_Callback*)jxs_add_camera_cb);
-    g_jxs_ui->win->end();
-  }
-  g_jxs_ui->win->show();
-}
+// ---- the toolkit-neutral view of the camera set, for the FLTK panes -------------
+bool slot_is_jxs(std::size_t slot) { return is_jxs(slot); }
+std::string slot_label(std::size_t slot) { return camera_label(slot); }
+std::size_t slot_count() { return camera_count(); }
+std::string jxs_controls_url(std::size_t slot) { return jxs_base_url(slot); }
+int default_match_master(std::size_t slave_slot) { return default_master_choice_index(slave_slot); }
 
-// ---- the controls pane -----------------------------------------------------
-// The widget mapping is the descriptor's own classification (jc_widget_t), which the
-// OBS plugin imports for the same purpose: Bool -> checkbox, Integer32 with an enum ->
-// dropdown, bounded Integer32 -> slider, Float -> value slider, arrays -> token text.
-// A control the camera reports as restart_required is shown disabled: it is read-only
-// on the wire, so offering it would be a lie.
-struct JxsCtrlWidget
-{
-  jc_widget_t kind;
-  Fl_Widget* w;
-  char name[JC_NAME_MAX];
-};
-static std::vector<JxsCtrlWidget> g_jxs_ctrl_widgets;
-
-static char g_jxs_ctrl_url[JC_TEXT_MAX] = {0};
-static Fl_Input* g_jxs_dest_input = nullptr;
-static Fl_Input* g_jxs_dest_port = nullptr;
-
-/* Stream shape: camera-side, restart-required, sent with the destination.
- * Index 0 of every table is "camera default" -> the node leaves the field
- * untouched. The label arrays are static because Fl_Choice stores the pointer,
- * not a copy. */
-static Fl_Choice* g_jxs_stream_res = nullptr;
-static Fl_Choice* g_jxs_stream_fps = nullptr;
-static Fl_Choice* g_jxs_stream_bpp = nullptr;
-static Fl_Choice* g_jxs_stream_audio = nullptr;
-static const char* const kJxsResLabels[] = {"camera default", "1280x720", "1920x1080", "3840x2160"};
-static const char* const kJxsResValues[] = {"", "1280x720", "1920x1080", "3840x2160"};
-static const char* const kJxsFpsLabels[] = {"camera default", "24", "25", "30", "50", "60"};
-static const int kJxsFpsValues[] = {0, 24, 25, 30, 50, 60};
-static const char* const kJxsBppLabels[] = {"camera default", "3 bpp", "4 bpp", "6 bpp", "8 bpp"};
-static const int kJxsBppValues[] = {0, 3, 4, 6, 8};
-static const char* const kJxsAudioLabels[] = {"leave unchanged", "enabled", "disabled"};
-static const int kJxsAudioValues[] = {-1, 1, 0};
-
-static void jxs_controls_apply_cb(Fl_Button*, void*)
-{
-  if (g_jxs_ctrl_url[0] == '\0')
-    return;
-  std::string body = "{";
-  bool first = true;
-  for (const JxsCtrlWidget& row : g_jxs_ctrl_widgets) {
-    // A restart_required control is read-only on the wire and is shown deactivated;
-    // deactivated widgets are never POSTed.
-    if (!row.w || !row.w->active())
-      continue;
-    std::string val;
-    if (row.kind == JC_W_BOOL) {
-      val = static_cast<Fl_Check_Button*>(row.w)->value() ? "true" : "false";
-    } else if (row.kind == JC_W_ENUM) {
-      Fl_Choice* ch = static_cast<Fl_Choice*>(row.w);
-      val = fmt::format("{}", reinterpret_cast<intptr_t>(
-                                  ch->menu()[ch->value()].user_data()));
-    } else if (row.kind == JC_W_INT) {
-      val = fmt::format("{}", static_cast<long>(static_cast<Fl_Slider*>(row.w)->value()));
-    } else if (row.kind == JC_W_FLOAT) {
-      val = fmt::format("{}", static_cast<double>(
-                                  static_cast<Fl_Value_Slider*>(row.w)->value()));
-    } else {
-      // Array controls must travel as a JSON ARRAY of numbers. The node's control handler accepts
-      // only Boolean, Number or JSONArray and refuses anything else as "needs a boolean or numeric
-      // value", so the camera's canonical token string - quoted - was rejected outright, which is
-      // what a tone curve came back as.
-      char canon[JC_TEXT_MAX];
-      jc_canon_tokens(static_cast<Fl_Input*>(row.w)->value(), canon, sizeof canon);
-      std::string items;
-      for (const char* p = canon; *p != '\0';) {
-        char* end = nullptr;
-        const double number = std::strtod(p, &end);
-        if (end == p) {
-          ++p;
-          continue;
-        }
-        items += fmt::format("{}{}", items.empty() ? "" : ", ", number);
-        p = end;
-      }
-      val = fmt::format("[{}]", items);
-    }
-    body += fmt::format("{}\"{}\": {}", first ? "" : ", ", row.name, val);
-    first = false;
-  }
-  body += "}";
-  if (first) {
-    logAppend("Controls: nothing to apply.");
-    return;
-  }
-  char resp[JC_TEXT_MAX] = {0};
-  char err[JC_ERR_MAX] = {0};
-  if (jc_controls_post(g_jxs_ctrl_url, body.c_str(), resp, sizeof resp, err, sizeof err))
-    logAppend(fmt::format("Controls: applied {}", body));
-  else
-    logAppend(fmt::format("Controls: apply failed ({})", err));
-}
+}  // namespace osr
 
 // ---- Match cameras: the image-match walk, driven from the controls pane ----
 //
@@ -2292,26 +2099,11 @@ static bool wait_frame_after(size_t i, uint64_t after, int timeout_ms)
   return false;
 }
 
-// What the walk found, handed back to the UI thread.
-struct MatchOutcome
-{
-  bool ok = false;            // the walk completed and a best curve was applied
-  bool absolute = false;
-  size_t slave = 0, master = 0;
-  double residual = -1.0;     // the score of the applied best curve, measured fresh (-1 = unmeasured)
-  double best_score = -1.0;   // the score the plan itself recorded for the best candidate
-  double gamma = 0.0, contrast = 0.0;
-  int tested = 0;
-  std::string message;
-};
-
+// The walk's own state. The RESULT type is osr::MatchOutcome (recorder_core.h), so a front end
+// can report it without including this file's guts; the pane's widgets are the pane's business and
+// are not named here.
 static std::atomic_bool g_match_running{false};
 static std::thread g_match_thread;
-static size_t g_match_slave_slot = 0;             // the camera whose controls pane this is
-static Fl_Choice* g_match_master_choice = nullptr;  // the master picker in that pane
-static Fl_Check_Button* g_match_absolute = nullptr; // "exposure pinned -> absolute score"
-static Fl_Box* g_match_status = nullptr;           // the pane's residual read-out
-static Fl_Button* g_match_button = nullptr;
 
 // The Raspberry Pi node is the intended default master: it is the flatter reference (contrast and
 // sharpness only, no tone curve), so the phone is matched against it rather than the other way
@@ -2336,34 +2128,29 @@ static int default_master_choice_index(size_t slave_slot)
 
 // The walk, on its own thread: apply -> settle -> measure -> feed the score back, for every
 // candidate in the helper's plan. The helper owns the SEARCH; this owns the timing and the frames.
-static void run_match_walk(size_t slave_slot, size_t master_slot, bool absolute)
+static void run_match_walk(size_t slave_slot, size_t master_slot, bool absolute,
+                           std::function<void(const osr::MatchOutcome&)> done)
 {
-  MatchOutcome out;
+  osr::MatchOutcome out;
   out.slave = slave_slot;
   out.master = master_slot;
   out.absolute = absolute;
 
   const std::string slave_url = jxs_base_url(slave_slot);
 
-  auto finish = [&out]() {
+  auto finish = [&out, &done]() {
     g_match_capture_on.store(false);
     logAppend(out.message);
-    MatchOutcome* heap = new MatchOutcome(out);
-    Fl::awake([](void* p) {
-      auto* o = static_cast<MatchOutcome*>(p);
-      if (g_match_button)
-        g_match_button->activate();
-      if (g_match_status)
-      {
-        const std::string s = o->ok
-            ? fmt::format("Match: residual {:.2f} (gamma {:.2f}, contrast {:.2f})",
-                          o->residual, o->gamma, o->contrast)
-            : std::string("Match: no result");
-        g_match_status->copy_label(s.c_str());
-        g_match_status->redraw();
-      }
-      delete o;
-    }, heap);
+    // The pane that asked is a widget: the result reaches it through the UI thread, never from
+    // this one.
+    if (osr::ui != nullptr)
+    {
+      osr::MatchOutcome copy = out;
+      osr::ui->post([done, copy] {
+        if (done)
+          done(copy);
+      });
+    }
     g_match_running.store(false);
   };
 
@@ -2460,284 +2247,58 @@ static void run_match_walk(size_t slave_slot, size_t master_slot, bool absolute)
   finish();
 }
 
-static void jxs_controls_match_cb(Fl_Button*, void*)
+namespace osr
+{
+
+// The gate in front of the walk: every refusal the pane used to make is made here instead, so the
+// reason is the recorder's answer and not the widget's guess.
+bool start_match_walk(std::size_t slave, std::size_t master, bool absolute,
+                      std::function<void(const MatchOutcome&)> done, std::string& why)
 {
   if (g_match_running.load())
   {
-    logAppend("Match: a walk is already running.");
-    return;
+    why = "a walk is already running.";
+    return false;
   }
-  const size_t slave = g_match_slave_slot;
   if (!is_jxs(slave) || jxs_base_url(slave).empty())
   {
-    logAppend("Match: the selected camera has no control API - a tone curve can only be applied to a node.");
-    return;
+    why = "the selected camera has no control API - a tone curve can only be applied to a node.";
+    return false;
   }
   if (camera_count() < 2)
   {
-    logAppend("Match: need at least one other camera to use as the master reference.");
-    return;
+    why = "need at least one other camera to use as the master reference.";
+    return false;
   }
-  if (!g_match_master_choice || g_match_master_choice->size() <= 0)
-    return;
-  const int msel = g_match_master_choice->value();
-  const size_t master =
-      static_cast<size_t>(reinterpret_cast<intptr_t>(g_match_master_choice->menu()[msel].user_data()));
   if (master == slave)
   {
-    logAppend("Match: the master must be a different camera from the one being matched.");
-    return;
+    why = "the master must be a different camera from the one being matched.";
+    return false;
   }
   if (!osr::app.session_active.load() && !osr::app.preview_running.load())
   {
-    logAppend("Match: start the preview first - the walk measures the decoded pictures, and there are "
-              "none while the cameras are idle.");
-    return;
+    why = "start the preview first - the walk measures the decoded pictures, and there are none "
+          "while the cameras are idle.";
+    return false;
   }
-  // Shape is the honest measure while both cameras are on auto exposure (the absolute level is the
-  // AEs' business, not the curve's); absolute is the honest one once the exposure is pinned.
-  const bool absolute = g_match_absolute && g_match_absolute->value() != 0;
-
   if (g_match_thread.joinable())
     g_match_thread.join();  // the previous walk has finished (g_match_running guarded above)
   g_match_running.store(true);
-  if (g_match_button)
-    g_match_button->deactivate();
-  if (g_match_status)
-  {
-    g_match_status->copy_label("Match: running...");
-    g_match_status->redraw();
-  }
   logAppend(fmt::format("Match: starting the walk - {} (slave) against {} (master), {} score, about 20 s.",
                         camera_label(slave), camera_label(master), absolute ? "absolute" : "shape"));
-  g_match_thread = std::thread(run_match_walk, slave, master, absolute);
+  g_match_thread = std::thread(run_match_walk, slave, master, absolute, std::move(done));
+  return true;
 }
 
-static void jxs_controls_dest_cb(Fl_Button*, void*);
+}  // namespace osr
 
-void btn_jxs_controls_cb(Fl_Button*, void*)
+static void add_source_action()
 {
-  const int sel = osr::app.ui->browser_source_list->value() - 1;
-  if (sel < 0 || !is_jxs(static_cast<size_t>(sel))) {
-    logAppend("Controls: select a JXS camera in the source list first.");
-    return;
-  }
-  const std::string url = jxs_base_url(static_cast<size_t>(sel));
-  if (url.empty()) {
-    logAppend("Controls: this camera has no API port known - add it via JXS Cameras... after a scan.");
-    return;
-  }
-  jc_controls_t ctrl;
-  if (!jc_controls_fetch(url.c_str(), &ctrl)) {
-    logAppend(fmt::format("Controls: cannot reach {} ({})", url, ctrl.error));
-    return;
-  }
-  g_strlcpy(g_jxs_ctrl_url, url.c_str(), sizeof g_jxs_ctrl_url);
-
-  if (g_jxs_controls_win) {
-    g_jxs_controls_win->hide();
-    Fl::delete_widget(g_jxs_controls_win);
-    g_jxs_controls_win = nullptr;
-    // The match widgets die with the window; a walk that is still finishing must not touch freed
-    // widgets, so drop the pointers here and let the rebuild below re-point them.
-    g_match_master_choice = nullptr;
-    g_match_absolute = nullptr;
-    g_match_status = nullptr;
-    g_match_button = nullptr;
-  }
-  g_jxs_ctrl_widgets.clear();
-
-  const int rows = ctrl.n_fields + 9;
-  // FLTK stores the label POINTER (Fl_Widget::label(const char*)); only
-  // copy_label() duplicates it. ctrl is a local, so every label that points
-  // into it must be copied - the window outlives this function.
-  const std::string title = fmt::format("Controls - {}", camera_label(static_cast<size_t>(sel)));
-  Fl_Window* win = new Fl_Window(520, 40 + rows * 30 + 40, title.c_str());
-  win->copy_label(title.c_str());
-  int y = 30;
-  if (!ctrl.status[0])
-    snprintf(ctrl.status, sizeof ctrl.status, "%d control(s), hot=%s", ctrl.n_fields,
-             ctrl.hot ? "yes" : "no");
-  Fl_Box* status_box = new Fl_Box(15, 5, 490, 20, ctrl.status);
-  status_box->copy_label(ctrl.status);
-
-  for (int f = 0; f < ctrl.n_fields; ++f) {
-    jc_field_t* c = &ctrl.fields[f];
-    JxsCtrlWidget row{};
-    row.kind = c->widget;
-    g_strlcpy(row.name, c->name, sizeof row.name);
-    // A ZOOM control states WHAT it drives: the node discovered the mechanism
-    // from the device (libcamera ScalerCrop / Camera2 zoom range / a UVC
-    // V4L2_CID_ZOOM_ABSOLUTE lens). Same rule as the OBS plugin's pane, so an
-    // operator cannot mistake a digital crop for a lens.
-    //
-    // The label is held in a std::string and NOT handed to FLTK as a borrowed
-    // pointer: Fl_Widget::label(const char*) stores the pointer, and anything
-    // scoped to this loop body is overwritten by the next field - that is what
-    // blanked every row in the pane. Each widget gets its own copy below.
-    std::string label(c->name);
-    if (c->has_zoom_type)
-      label = fmt::format("{}  |  {}{}{}", c->name, jc_zoom_type_label(c->zoom_type),
-                          c->zoom_type_source[0] ? ": " : "", c->zoom_type_source);
-    Fl_Widget* w = nullptr;
-    if (c->widget == JC_W_BOOL) {
-      Fl_Check_Button* b = new Fl_Check_Button(25, y, 300, 25, label.c_str());
-      b->value(c->has_value && c->val_bool);
-      w = b;
-    } else if (c->widget == JC_W_ENUM) {
-      Fl_Choice* ch = new Fl_Choice(180, y, 250, 25, label.c_str());
-      for (int e = 0; e < c->enum_count; ++e)
-        ch->add(c->enums[e].label, nullptr, nullptr,
-                reinterpret_cast<void*>(static_cast<intptr_t>(c->enums[e].value)));
-      for (int e = 0; e < c->enum_count; ++e)
-        if (c->has_value && c->enums[e].value == static_cast<int>(c->val_num))
-          ch->value(e);
-      w = ch;
-    } else if (c->widget == JC_W_INT) {
-      Fl_Slider* s = new Fl_Slider(180, y, 250, 25, label.c_str());
-      s->type(FL_HOR_NICE_SLIDER);
-      // Fl_Slider::draw() draws the label inside its own box, which for a nice
-      // slider is the ~17px handle - the text never survives there. An outside
-      // alignment hands the label to the group, which draws it in the name
-      // column on the left like every other row.
-      s->align(FL_ALIGN_LEFT);
-      s->bounds(c->has_min ? c->imin : 0, c->has_max ? c->imax : 100);
-      s->step(1);
-      s->value(c->has_value ? c->val_num : 0);
-      w = s;
-    } else if (c->widget == JC_W_FLOAT) {
-      Fl_Value_Slider* s = new Fl_Value_Slider(180, y, 250, 25, label.c_str());
-      s->type(FL_HOR_NICE_SLIDER);
-      s->align(FL_ALIGN_LEFT);
-      s->bounds(c->has_min ? c->fmin : 0.0, c->has_max ? c->fmax : 1.0);
-      s->value(c->has_value ? c->val_num : 0.0);
-      w = s;
-    } else {
-      Fl_Input* in = new Fl_Input(180, y, 250, 25, label.c_str());
-      if (c->has_value)
-        in->value(c->val_text);
-      w = in;
-    }
-    // copy_label() strdups; the widget frees its own copy when it is destroyed.
-    w->copy_label(label.c_str());
-    if (c->restart_required) {
-      w->deactivate();
-      w->tooltip("read-only while streaming: restart_required");
-      const std::string rl = fmt::format("{} (restart required)", label);
-      w->copy_label(rl.c_str());
-    }
-    row.w = w;
-    g_jxs_ctrl_widgets.push_back(row);
-    y += 30;
-  }
-
-  g_jxs_dest_input = new Fl_Input(180, y, 250, 25, "Stream destination");
-  g_jxs_dest_port = new Fl_Input(445, y, 60, 25, "port");
-  g_jxs_dest_port->value("5001");
-
-  /* Stream shape. Each choice falls back to "camera default", which sends an
-   * empty value so the node keeps whatever it has. */
-  g_jxs_stream_res = new Fl_Choice(180, y + 30, 150, 25, "Resolution");
-  for (const char* l : kJxsResLabels) g_jxs_stream_res->add(l);
-  g_jxs_stream_res->value(0);
-  g_jxs_stream_fps = new Fl_Choice(400, y + 30, 105, 25, "fps");
-  for (const char* l : kJxsFpsLabels) g_jxs_stream_fps->add(l);
-  g_jxs_stream_fps->value(0);
-
-  g_jxs_stream_bpp = new Fl_Choice(180, y + 60, 150, 25, "Bits/pixel");
-  for (const char* l : kJxsBppLabels) g_jxs_stream_bpp->add(l);
-  g_jxs_stream_bpp->value(0);
-  g_jxs_stream_audio = new Fl_Choice(400, y + 60, 105, 25, "Audio");
-  for (const char* l : kJxsAudioLabels) g_jxs_stream_audio->add(l);
-  g_jxs_stream_audio->value(0);
-
-  Fl_Button* setdest = new Fl_Button(180, y + 90, 130, 25, "Set destination");
-  setdest->callback((Fl_Callback*)jxs_controls_dest_cb);
-  Fl_Button* apply = new Fl_Button(320, y + 90, 110, 25, "Apply hot");
-  apply->callback((Fl_Callback*)jxs_controls_apply_cb);
-  new Fl_Box(25, y + 120, 480, 20,
-             "restart_required controls are read-only; the destination restarts the stream.");
-
-  // --- Match cameras: drive the shared image-match helper on THIS camera (the slave)
-  //     against a chosen master. The Pi node is the intended master (the flatter reference).
-  g_match_slave_slot = static_cast<size_t>(sel);
-  g_match_master_choice = new Fl_Choice(180, y + 155, 250, 25, "Match master");
-  g_match_master_choice->tooltip(
-      "The camera to match TO. The Raspberry Pi node is the intended master: it is the flatter "
-      "reference (no tone curve), so this camera is bent to it.");
-  for (size_t i = 0; i < camera_count(); ++i)
-  {
-    if (i == g_match_slave_slot)
-      continue;  // a camera cannot be its own master
-    g_match_master_choice->add(camera_label(i).c_str(), nullptr, nullptr,
-                               reinterpret_cast<void*>(static_cast<intptr_t>(i)));
-  }
-  const int def_master = default_master_choice_index(g_match_slave_slot);
-  for (int e = 0; e < g_match_master_choice->size(); ++e)
-    if (static_cast<int>(reinterpret_cast<intptr_t>(
-            g_match_master_choice->menu()[e].user_data())) == def_master)
-      g_match_master_choice->value(e);
-  g_match_absolute = new Fl_Check_Button(25, y + 185, 340, 25, "Exposure pinned (score absolute)");
-  g_match_absolute->tooltip(
-      "Off while both cameras are on auto exposure: the shape score is the honest measure then. "
-      "On once the exposure is pinned: the absolute score is.");
-  g_match_button = new Fl_Button(180, y + 215, 130, 25, "Match cameras");
-  g_match_button->callback((Fl_Callback*)jxs_controls_match_cb);
-  g_match_status = new Fl_Box(25, y + 245, 480, 20, "Match: idle");
-  g_match_status->copy_label("Match: idle");
-  g_match_status->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-
-  win->end();
-  g_jxs_controls_win = win;
-  win->show();
-  logAppend(fmt::format("Controls: {} fetched {} field(s), {} restart-required",
-                        url, ctrl.n_fields, ctrl.n_restart));
-}
-
-static void jxs_controls_dest_cb(Fl_Button*, void*)
-{
-  if (g_jxs_ctrl_url[0] == '\0' || !g_jxs_dest_input)
-    return;
-  const char* dest = g_jxs_dest_input->value();
-  const int port = g_jxs_dest_port ? atoi(g_jxs_dest_port->value()) : 5001;
-  if (!dest || *dest == '\0') {
-    logAppend("Controls: enter a destination address first.");
-    return;
-  }
-  const std::string port_str = fmt::format("{}", port);
-
-  // The stream shape travels with the destination: all four keys restart the
-  // node's stream, so one write covers them and the camera restarts once.
-  auto pick_idx = [](Fl_Choice* c, int n) {
-    const int v = c ? c->value() : 0;
-    return (v >= 0 && v < n) ? v : 0;
-  };
-  jc_stream_cfg_t cfg{};
-  cfg.dest = dest;
-  cfg.port = port_str.c_str();
-  cfg.resolution = kJxsResValues[pick_idx(g_jxs_stream_res, 4)];
-  cfg.fps = kJxsFpsValues[pick_idx(g_jxs_stream_fps, 6)];
-  cfg.bpp = kJxsBppValues[pick_idx(g_jxs_stream_bpp, 5)];
-  cfg.audio = kJxsAudioValues[pick_idx(g_jxs_stream_audio, 3)];
-
-  char resp[JC_TEXT_MAX] = {0};
-  char err[JC_ERR_MAX] = {0};
-  if (jc_node_configure_stream(g_jxs_ctrl_url, &cfg, resp, sizeof resp, err, sizeof err))
-    logAppend(fmt::format(
-        "Controls: {}:{} bpp={} res={} fps={} audio={} (the camera restarts its stream)", dest, port,
-        cfg.bpp ? std::to_string(cfg.bpp) : "unchanged",
-        (cfg.resolution && *cfg.resolution) ? cfg.resolution : "unchanged",
-        cfg.fps ? std::to_string(cfg.fps) : "unchanged",
-        cfg.audio < 0 ? "unchanged" : (cfg.audio ? "on" : "off")));
-  else
-    logAppend(fmt::format("Controls: destination refused ({})", err));
-}
-
-void add_source_cb(Fl_Button*, void*)
-{
-  const char* filename = osr::app.ui->filename_input->value();
-  if (!filename || strlen(filename) == 0) {
-    logAppend("Error: Please enter a target filename before adding a source.");
+  // The field is the source's label in the take's file names, not a path: the take's folder and
+  // name come from the session root.
+  const std::string label = osr::ui != nullptr ? osr::ui->filename() : std::string();
+  if (label.empty()) {
+    logAppend("Error: Please enter a label for this source before adding it.");
     return;
   }
 
@@ -2749,16 +2310,18 @@ void add_source_cb(Fl_Button*, void*)
     if (device != nullptr && std::find(audio.begin(), audio.end(), device) == audio.end())
       audio.push_back(device);
   osr::config.audio_sources.push_back(audio);
-  osr::config.filenames.push_back(std::string(filename));
+  osr::config.labels.push_back(label);
 
-  osr::app.ui->filename_input->value("");
+  if (osr::ui != nullptr)
+    osr::ui->set_filename("");
   update_source_list();
 }
 
-void remove_source_cb(Fl_Button*, void*)
+static void remove_source_action()
 {
-  if (osr::app.ui->browser_source_list->value()) {
-    const int idx = osr::app.ui->browser_source_list->value() - 1;
+  const int row = osr::ui != nullptr ? osr::ui->selected_source() : -1;
+  if (row >= 0) {
+    const int idx = row;
     // Which list a slot came from depends on its index: device cameras are the low
     // slots, network cameras the ones after them.
     if (static_cast<size_t>(idx) >= osr::config.video_sources.size()) {
@@ -2772,7 +2335,7 @@ void remove_source_cb(Fl_Button*, void*)
       osr::config.audio_sources.erase(osr::config.audio_sources.begin()
                                       + static_cast<ptrdiff_t>(idx));
     }
-    osr::config.filenames.erase(osr::config.filenames.begin()
+    osr::config.labels.erase(osr::config.labels.begin()
                                 + static_cast<ptrdiff_t>(idx));
     // Removing a camera shifts every later one into a different slot, so every slot's measured
     // range is stale now.
@@ -4046,38 +3609,45 @@ static void build_preview_pipeline()
   }
 }
 
-// Per-camera output file for the camera's current segment. The first segment of a take keeps the
-// name the operator typed; later ones are suffixed _seg2, _seg3 ... so a restart never
-// overwrites footage that is already on disk.
+// Per-camera output file for the camera's current segment: "<root>-<label>-<NNN>". The number is
+// claimed by creating the file (naming.h), once per segment: the muxer's location, the sidecar and
+// the log all name the same file rather than reserving a new one each.
 static std::string segment_path(size_t i)
 {
-  const int seg = osr::app.source[i].segment.load();
-  std::string base = osr::config.filenames[i];
-  // A name with no directory means "the process's working directory", which for the service is the
-  // application's own folder - so a take would scatter its cameras across two trees, the ones with a
-  // path in the folder the operator meant and the ones without into the program directory. Follow the
-  // first source's directory instead; only when no source names one does the working directory stand.
-  if (base.find_first_of("/\\") == std::string::npos) {
-    for (const std::string& named : osr::config.filenames) {
-      const auto slash = named.find_last_of("/\\");
-      if (slash != std::string::npos) {
-        base = named.substr(0, slash + 1) + base;
-        break;
-      }
-    }
-  }
-  if (seg > 1)
-    base += fmt::format("_seg{}", seg);
-  // A JXS camera's own mode decides the container, not the take's codec: passthrough
-  // records the camera's transport stream verbatim and ToMkv writes lossless FFV1 in
-  // Matroska. Both are per camera because they describe that camera's link.
+  const std::string label =
+      i < osr::config.labels.size() ? osr::config.labels[i] : fmt::format("cam{}", i);
+
+  // A JXS camera's own mode decides the container, not the take's codec: passthrough records the
+  // camera's transport stream verbatim and ToMkv writes lossless FFV1 in Matroska. Both are per
+  // camera because they describe that camera's link.
+  std::string extension;
   if (is_jxs(i)) {
     if (jxs_of(i).mode == osr::JxsRecordMode::Passthrough)
-      return base + ".ts";
-    if (jxs_of(i).mode == osr::JxsRecordMode::ToMkv)
-      return base + ".mkv";
+      extension = ".ts";
+    else if (jxs_of(i).mode == osr::JxsRecordMode::ToMkv)
+      extension = ".mkv";
   }
-  return base + osr::get_filename_extension(osr::config.codec);
+  if (extension.empty())
+    extension = osr::get_filename_extension(osr::config.codec);
+
+  const std::string root = osr::config.root.empty() ? std::string{"take"} : osr::config.root;
+  const std::string stem = root + "-" + osr::sanitise_label(label);
+
+  if (i >= osr::App::kMaxSources)
+    return osr::numbered_path(stem, 1, extension);
+
+  osr::SourceState& state = osr::app.source[i];
+  const int segment = state.segment.load();
+  std::lock_guard<std::mutex> lock(state.file_mutex);
+  if (state.file_segment != segment || state.file.empty()) {
+    state.file = osr::reserve_path(stem, extension);
+    state.file_segment = segment;
+    if (state.file.empty())
+      logAppend(fmt::format(
+          "Error: cannot reserve a file named {} in {} - check the directory exists and is writable",
+          stem, root));
+  }
+  return state.file;
 }
 
 // Build the encode (consumer) pipeline for ONE camera and return it: one encoder chain, one
@@ -4316,7 +3886,19 @@ static std::string gst_error_reason(const gchar* debug_info)
 
 static void shutdown_and_release(GstElement*& element) { osr_shutdown_and_release(element); }
 
+// One camera's thread for as long as it is asked to run. It leaves either because the take is over
+// (stop_requested) or because THIS camera was stopped (camera_stop), and either way it finalises its
+// own file on the way out. Whether it gave up is recorded on the camera, so the state the slot is
+// left in is the thread's own outcome rather than something the operator's click assumes.
+static void camera_thread_body(size_t i);
+
 static void camera_thread(size_t i)
+{
+  camera_thread_body(i);
+  osr::camera_finish(osr::app.source[i].state, osr::app.source[i].gave_up.load());
+}
+
+static void camera_thread_body(size_t i)
 {
   GstElement* capture = nullptr;
   GstElement* encode = nullptr;
@@ -4389,17 +3971,24 @@ static void camera_thread(size_t i)
     return true;
   };
 
+  const auto stopping = [i]() {
+    return osr::app.stop_requested.load() || osr::app.source[i].camera_stop.load();
+  };
+
   segment_started = gst_util_get_timestamp();
   running = build_and_start();
-  if (running) osr::app.source_epoch[i].fetch_add(1);
-  if (running && osr::app.recording.load()) {
-    open_segment_record(i, "");
-    segment_started = gst_util_get_timestamp();
-  } else if (!running) {
+  if (running) {
+    osr::app.source_epoch[i].fetch_add(1);
+    osr::app.source[i].state.store(osr::kCameraRunning);
+    if (osr::app.recording.load()) {
+      open_segment_record(i, "");
+      segment_started = gst_util_get_timestamp();
+    }
+  } else {
     append_note(i, "could not start this camera");
   }
 
-  while (osr::app.run.load() && !osr::app.stop_requested.load()) {
+  while (osr::app.run.load() && !stopping()) {
     if (!running) {
       // ---- rebuild path -------------------------------------------------
       if (!osr::app.recording.load()) {
@@ -4429,10 +4018,9 @@ static void camera_thread(size_t i)
                                  fail_streak, osr::config.restart_max_attempts,
                                  GST_TIME_AS_MSECONDS(backoff)));
       const GstClockTime wake = gst_util_get_timestamp() + backoff;
-      while (osr::app.run.load() && !osr::app.stop_requested.load()
-             && gst_util_get_timestamp() < wake)
+      while (osr::app.run.load() && !stopping() && gst_util_get_timestamp() < wake)
         g_usleep(50 * 1000);
-      if (!osr::app.run.load() || osr::app.stop_requested.load()) {
+      if (!osr::app.run.load() || stopping()) {
         teardown();
         return;
       }
@@ -4442,6 +4030,7 @@ static void camera_thread(size_t i)
       running = build_and_start();
       if (running) osr::app.source_epoch[i].fetch_add(1);
       if (running) {
+        osr::app.source[i].state.store(osr::kCameraRunning);
         osr::app.source[i].restarts.fetch_add(1);
         open_segment_record(i, "restart");
         segment_started = gst_util_get_timestamp();
@@ -4567,8 +4156,121 @@ static void camera_thread(size_t i)
   teardown();
 }
 
-// The preview pipeline is shared by every camera and never restarted: a camera's producers
-// re-register under the same names and the preview picks them up by itself.
+// ---- per-camera control: ONE camera's start, stop and restart -----------------------------------
+//
+// The pipeline work stays in camera_thread; these only move the flags and join the ONE thread they
+// name, so every other camera keeps recording straight through a stop. A stop waits for that
+// camera's muxer to write its footer, so these must never run in a UI callback: the callbacks hand
+// them to a worker (cam_control_dispatch below). Safe from any other thread, one action per camera
+// at a time.
+
+static bool start_preview();
+
+// Everything that starts or joins a camera thread takes this: a take can be stopping on the UI
+// thread while the operator stops one camera, and camera_threads is not a container two writers may
+// touch at once. Camera threads themselves never take it, so waiting on one while holding it is safe.
+static std::mutex g_camera_threads_mutex;
+
+static bool camera_slot(size_t i) { return i < camera_count() && i < osr::App::kMaxSources; }
+
+// A camera's EOS reaches the preview's tile for it too, and on a rig with one camera that can end the
+// shared preview. During a take the preview is part of the take, so rebuild it for the cameras still
+// running; while the preview is alive this does nothing at all, so a per-camera stop never disturbs
+// anyone else's tile.
+static void restart_preview_if_ended()
+{
+  if (osr::app.preview_running.load() || !osr::app.recording.load())
+    return;
+  bool any_active = false;
+  for (size_t k = 0; k < camera_count() && k < osr::App::kMaxSources; ++k)
+    any_active = any_active || osr::camera_is_active(osr::app.source[k].state.load());
+  if (!any_active)
+    return;
+  if (osr::app.preview_thread.valid())
+    osr::app.preview_thread.wait();
+  if (osr::app.preview_pipeline != nullptr && !osr::app.preview_running.load())
+    start_preview();
+}
+
+// Start camera i's thread. The caller has already put the slot into kCameraStarting and, for a
+// restart, moved it to its next segment.
+static void launch_camera_thread(size_t i)
+{
+  if (osr::app.camera_threads.size() <= i)
+    osr::app.camera_threads.resize(i + 1);
+  osr::app.camera_threads[i] = std::async(std::launch::async, camera_thread, i);
+}
+
+static bool camera_start(size_t i)
+{
+  if (!camera_slot(i))
+    return false;
+  {
+    std::lock_guard<std::mutex> lock(g_camera_threads_mutex);
+    osr::SourceState& s = osr::app.source[i];
+    if (!osr::app.session_active.load()) {
+      append_note(i, "not started: no session is running");
+      return false;
+    }
+    if (!osr::camera_can_start(s.state.load())) {
+      append_note(i, fmt::format("not started: already {}",
+                                 osr::camera_state_name(s.state.load())));
+      return false;
+    }
+    // A thread that has already returned is joined before its future is replaced, never during.
+    if (i < osr::app.camera_threads.size() && osr::app.camera_threads[i].valid())
+      osr::app.camera_threads[i].wait();
+
+    // The next number, never the file this camera was stopped on: its footer is already written,
+    // and a fresh muxer on an existing file would truncate it. segment keys the file memo
+    // (segment_path), so this increment is what makes a restart write somewhere new.
+    s.segment.fetch_add(1);
+    s.restarts.fetch_add(1);
+    s.gave_up.store(false);
+    s.recording.store(false);
+    osr::camera_begin_start(s.state, s.camera_stop);
+    launch_camera_thread(i);
+    append_note(i, fmt::format("camera started by the operator -> {}", segment_path(i)));
+  }
+  // Outside the lock: rebuilding the preview can wait seconds, and the UI thread needs that lock to
+  // stop a take.
+  restart_preview_if_ended();
+  return true;
+}
+
+static bool camera_stop(size_t i)
+{
+  if (!camera_slot(i))
+    return false;
+  {
+    std::lock_guard<std::mutex> lock(g_camera_threads_mutex);
+    osr::SourceState& s = osr::app.source[i];
+    if (!osr::camera_request_stop(s.state, s.camera_stop))
+      return false;
+
+    // Only this camera's thread is joined: the others are recording and are not touched. The thread
+    // finalises its own file (EOS into its own muxer) before it returns, so when this does, that
+    // file is closed and the preview has lost exactly one producer.
+    if (i < osr::app.camera_threads.size() && osr::app.camera_threads[i].valid())
+      osr::app.camera_threads[i].wait();
+
+    append_note(i, "camera stopped - its file is closed, the other cameras were not touched");
+  }
+  restart_preview_if_ended();
+  return true;
+}
+
+static bool camera_restart(size_t i)
+{
+  if (!camera_slot(i))
+    return false;
+  if (osr::camera_is_active(osr::app.source[i].state.load()) && !camera_stop(i))
+    return false;
+  return camera_start(i);
+}
+
+// The preview pipeline is shared by every camera and is rebuilt only when it has ended: a camera's
+// producers re-register under the same names and a live preview picks them up by itself.
 static void preview_thread_fn()
 {
   auto bus = gst_element_get_bus(osr::app.preview_pipeline);
@@ -4619,15 +4321,11 @@ static void preview_thread_fn()
   // UI thread - a preview that ended by any path other than Stop left it greyed out
   // saying "Stop Preview" forever (the window-close case). The record button only if
   // no take is in flight.
-  Fl::lock();
-  osr::app.ui->btn_preview->label("Start Preview");
-  osr::app.ui->btn_preview->activate();
-  if (!osr::app.recording.load()) {
-    osr::app.ui->btn_record->label("Start Recording");
-    osr::app.ui->btn_record->activate();
+  {
+    const bool recording = osr::app.recording.load();
+    osr::ui->set_transport_state(recording ? "Stop Recording" : "Start Recording", !recording,
+                                 "Start Preview", true);
   }
-  Fl::unlock();
-  Fl::awake();
 }
 
 // Start (or refresh) the shared preview over the cameras' producers.
@@ -4669,11 +4367,9 @@ static bool start_preview()
   if (!g_health_timer_started) {
     g_health_timer_started = true;
     // Arming a timer is UI-thread work, and start_preview() can now be reached from the take
-    // transition's worker thread (record_transition), so take the lock. Recursive, so the UI-thread
-    // callers are unaffected.
-    Fl::lock();
-    Fl::add_timeout(0.5, health_tick_cb);
-    Fl::unlock();
+    // transition's worker thread (record_transition). schedule() queues onto the UI thread from any
+    // thread, so no lock is needed here.
+    osr::ui->schedule(0.5, [] { health_tick_cb(); }, false);
   }
   osr::app.preview_thread = std::async(std::launch::async, preview_thread_fn);
   if (gst_element_set_state(osr::app.preview_pipeline, GST_STATE_PLAYING)
@@ -4687,6 +4383,7 @@ static bool start_preview()
 // Start a take: one camera thread per source, each owning its own pair of pipelines from here on.
 static bool start_session(bool record)
 {
+  std::lock_guard<std::mutex> lock(g_camera_threads_mutex);
   if (camera_count() == 0) {
     logAppend("Error: No sources added.");
     return false;
@@ -4705,6 +4402,8 @@ static bool start_session(bool record)
 
   // The disk guard runs before a single camera thread starts: a take refused here costs a click, a
   // take that dies of a full filesystem costs the end of the show.
+  if (record)
+    ensure_take_folder();
   if (record && !disk_guard_for_take())
     return false;
 
@@ -4714,17 +4413,31 @@ static bool start_session(bool record)
   size_t n = camera_count();
   if (n > osr::App::kMaxSources)
     n = osr::App::kMaxSources;
+
+  // Every slot starts this take with no stop against it: a camera stopped by hand in the last take
+  // must not come back into this one already asked to stop.
+  for (size_t i = 0; i < osr::App::kMaxSources; ++i) {
+    osr::app.source[i].camera_stop.store(false);
+    osr::app.source[i].state.store(osr::kCameraIdle);
+  }
   for (size_t i = 0; i < n; ++i) {
     osr::app.source[i].segment.store(1);
     osr::app.source[i].restarts.store(0);
     osr::app.source[i].gave_up.store(false);
     osr::app.source[i].recording.store(false);
     {
+      // A new take reserves its own files: segment 1 of this take is not segment 1 of the last one.
+      std::lock_guard<std::mutex> lock(osr::app.source[i].file_mutex);
+      osr::app.source[i].file.clear();
+      osr::app.source[i].file_segment = 0;
+    }
+    {
       std::lock_guard<std::mutex> lock(osr::app.notes_mutex);
       osr::app.source_segments[i].clear();
       osr::app.source_notes[i].clear();
     }
-    osr::app.camera_threads.push_back(std::async(std::launch::async, camera_thread, i));
+    osr::camera_begin_start(osr::app.source[i].state, osr::app.source[i].camera_stop);
+    launch_camera_thread(i);
   }
   return true;
 }
@@ -4739,8 +4452,13 @@ static bool start_session(bool record)
 // preview never finalises; the take's own producers then re-register under the same names.
 static void stop_session_impl(bool detach)
 {
+  std::lock_guard<std::mutex> lock(g_camera_threads_mutex);
   osr::app.stop_requested.store(true);
   osr::app.detach_requested.store(detach);
+  // "Stop everything" is still every camera's own flag: a per-camera stop means the same thing to
+  // one thread as the global stop means to all of them, so nothing depends on which one it saw.
+  for (size_t i = 0; i < osr::App::kMaxSources; ++i)
+    osr::app.source[i].camera_stop.store(true);
 
   if (!detach && osr::app.preview_pipeline && osr::app.preview_running.load())
     gst_element_send_event(osr::app.preview_pipeline, gst_event_new_eos());
@@ -4768,9 +4486,9 @@ static void stop_session()
   stop_session_impl(false);
 }
 
-// A service stop (SIGTERM) or Ctrl-C has to leave by the same door as the Stop button: Fl::run()
-// returns and the shutdown after it finalises every camera's take. The handler may only record the
-// request - nothing else is safe from a signal context - so the FLTK loop turns it into the quit.
+// A service stop (SIGTERM) or Ctrl-C has to leave by the same door as the Stop button: the event
+// loop returns and the shutdown after it finalises every camera's take. The handler may only record
+// the request - nothing else is safe from a signal context - so the UI timer turns it into the quit.
 static volatile sig_atomic_t shutdown_requested = 0;
 static bool shutdown_in_progress = false;
 
@@ -4779,14 +4497,14 @@ static void request_shutdown(int)
   shutdown_requested = 1;
 }
 
-static void shutdown_poll(void *)
+static void shutdown_poll()
 {
   if (shutdown_requested != 0) {
     shutdown_requested = 0;
     shutdown_in_progress = true;
     // Stop on a worker thread exactly as the Stop button does, and only end the loop once it has
-    // finished: the camera threads need the event loop alive to wind down, so stopping after
-    // Fl::run() has returned deadlocks them.
+    // finished: the camera threads need the event loop alive to wind down, so stopping after the
+    // loop has returned deadlocks them.
     osr::log(std::string("shutdown: signal received - finalising the take"));
     osr::app.shutdown_thread = std::async(std::launch::async, stop_session);
   }
@@ -4795,21 +4513,15 @@ static void shutdown_poll(void *)
     if (osr::app.shutdown_thread.valid()
         && osr::app.shutdown_thread.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
       osr::log(std::string("shutdown: session stopped - exiting"));
-      Fl::remove_timeout(shutdown_poll, nullptr);
-      // FLTK 1.3 has no Fl::quit(): run() returns once no window is shown.
-      for (Fl_Window *w = Fl::first_window(); w;) {
-        Fl_Window *next = Fl::next_window(w);
-        w->hide();
-        w = next;
-      }
+      osr::ui->quit();  // the toolkit closes its own window; that is the adapter's business
       return;
     }
   }
 
-  Fl::repeat_timeout(0.1, shutdown_poll, nullptr);
+  osr::ui->schedule(0.1, [] { shutdown_poll(); }, false);
 }
 
-void btn_preview_cb(Fl_Button*, void*)
+static void preview_button_action()
 {
   // Wait out a shutdown still in flight so a take never starts on half-torn-down state.
   if (osr::app.shutdown_thread.valid())
@@ -4824,11 +4536,8 @@ void btn_preview_cb(Fl_Button*, void*)
   }
   start_preview();
 
-  Fl::lock();
-  osr::app.ui->btn_preview->label("Stop Preview");
-  osr::app.ui->btn_preview->deactivate();
-  Fl::unlock();
-  Fl::awake();
+  osr::ui->set_transport_state(osr::app.recording.load() ? "Stop Recording" : "Start Recording",
+                               !osr::app.recording.load(), "Stop Preview", false);
 }
 
 // The preview -> record transition, on its own thread. It has to WAIT for the preview thread, and that
@@ -4857,12 +4566,7 @@ static void record_transition()
   {
     // A refused take (the disk guard is the one that can refuse) must leave the panel usable: the
     // Record button is disabled while this transition runs.
-    Fl::lock();
-    osr::app.ui->btn_record->label("Start Recording");
-    osr::app.ui->btn_record->activate();
-    osr::app.ui->btn_preview->activate();
-    Fl::unlock();
-    Fl::awake();
+    osr::ui->set_transport_state("Start Recording", true, "Start Preview", true);
     return;
   }
   start_preview();
@@ -4872,22 +4576,19 @@ static void record_transition()
                         camera_count()));
   for (size_t i = 0; i < camera_count()
        && i < osr::App::kMaxSources; ++i) {
-    logAppend(fmt::format("  CAM {} -> {}  (restarts write _seg2, _seg3, ...)",
-                          i, segment_path(i)));
+    logAppend(fmt::format("  CAM {} -> {}  (a restart takes the next number)", i, segment_path(i)));
   }
 
-  Fl::lock();
-  osr::app.ui->btn_record->label("Stop Recording");
-  osr::app.ui->btn_record->deactivate();
-  if (osr::app.preview_running.load()) {
-    osr::app.ui->btn_preview->label("Stop Preview");
-    osr::app.ui->btn_preview->deactivate();
+  {
+    // The preview button only states "Stop Preview" once the fresh preview is really running; a
+    // take whose preview failed leaves it offering a retry instead of a Stop that would do nothing.
+    const bool previewing = osr::app.preview_running.load();
+    osr::ui->set_transport_state("Stop Recording", false,
+                                 previewing ? "Stop Preview" : "Start Preview", !previewing);
   }
-  Fl::unlock();
-  Fl::awake();
 }
 
-void btn_record_cb(Fl_Button*, void*)
+static void record_button_action()
 {
   // Everything this does can wait - for a stop still in flight, and for the preview thread to leave -
   // so it runs on a thread of its own (record_transition) and never blocks the UI. The previous
@@ -4901,28 +4602,12 @@ void btn_record_cb(Fl_Button*, void*)
                                          record_transition();
                                        });
 
-  Fl::lock();
-  osr::app.ui->btn_record->deactivate();  // one transition at a time
-  Fl::unlock();
-  Fl::awake();
-}
-void cb_codec_select(Fl_Menu_*, void* v)
-{
-  // Convert the callback user_data pointer to an integer-sized type, then to
-  // the enum.
-  osr::config.codec =
-      static_cast<osr::Codec>(reinterpret_cast<std::intptr_t>(v));
+  osr::ui->set_transport_state("Stop Recording", false,
+                               osr::app.session_active.load() ? "Stop Preview" : "Start Preview",
+                               !osr::app.session_active.load());
 }
 
-void cb_quality_select(Fl_Menu_*, void* v)
-{
-  // Convert the callback user_data pointer to an integer-sized type, then to
-  // the enum.
-  osr::config.quality =
-      static_cast<osr::Quality>(reinterpret_cast<std::intptr_t>(v));
-}
-
-void btn_stop_cb(Fl_Button*, void*)
+static void stop_button_action()
 {
   // Stopping is per camera and waits for each one to finalise its file, so it runs on its own
   // thread rather than blocking the UI.
@@ -4930,17 +4615,382 @@ void btn_stop_cb(Fl_Button*, void*)
     osr::app.shutdown_thread.wait();
   osr::app.shutdown_thread = std::async(std::launch::async, stop_session);
 
-  Fl::lock();
-  osr::app.ui->btn_preview->label("Start Preview");
-  osr::app.ui->btn_preview->activate();
-  osr::app.ui->btn_record->label("Start Recording");
-  osr::app.ui->btn_record->activate();
-  Fl::unlock();
-  Fl::awake();
+  osr::ui->set_transport_state("Start Recording", true, "Start Preview", true);
 }
 
-auto main() -> int
+// ---- the per-camera buttons ---------------------------------------------------------------------
+//
+// They act on the row selected in the camera list, and they never do the work themselves: stopping
+// one camera waits for its muxer to write that file's footer, which is seconds, and seconds on the UI
+// thread is the frozen window this app has had before. One worker per camera; a click while that
+// camera's previous action is still running is dropped rather than queued behind a thread that is
+// already leaving.
+
+static void update_camera_state_label();  // defined below, next to its timer
+
+static size_t selected_camera()
 {
+  const int row = osr::ui != nullptr ? osr::ui->selected_source() : -1;
+  if (row < 0)
+    return SIZE_MAX;
+  return static_cast<size_t>(row);
+}
+
+enum class CamAction
+{
+  Start,
+  Stop,
+  Restart
+};
+
+static std::future<void> g_camera_control[osr::App::kMaxSources];
+
+static void cam_control_dispatch(size_t i, CamAction action)
+{
+  if (i >= osr::App::kMaxSources)
+    return;
+  if (g_camera_control[i].valid()
+      && g_camera_control[i].wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+    logAppend(fmt::format("CAM {}: a start/stop is still finishing - try again when it ends", i));
+    return;
+  }
+  g_camera_control[i] = std::async(std::launch::async, [i, action]()
+  {
+    switch (action) {
+    case CamAction::Start:
+      camera_start(i);
+      break;
+    case CamAction::Stop:
+      camera_stop(i);
+      break;
+    case CamAction::Restart:
+      camera_restart(i);
+      break;
+    }
+    // The state label reads the flags this thread has just set, on the UI thread.
+    if (osr::ui != nullptr)
+      osr::ui->post([] { update_camera_state_label(); });
+  });
+}
+
+static void cam_action_from_ui(CamAction action)
+{
+  const size_t i = selected_camera();
+  if (i == SIZE_MAX) {
+    logAppend("Select a camera in the list first.");
+    return;
+  }
+  cam_control_dispatch(i, action);
+}
+
+static void camera_button_action(int action)
+{
+  switch (action)
+  {
+    case 0: cam_action_from_ui(CamAction::Start); break;
+    case 1: cam_action_from_ui(CamAction::Stop); break;
+    case 2: cam_action_from_ui(CamAction::Restart); break;
+    default: break;
+  }
+}
+
+// The selected camera's state, from the atomic its own thread writes, plus the last thing that
+// happened to it - the one place an operator can see "this camera stopped" without reading the log.
+static void update_camera_state_label()
+{
+  const size_t i = selected_camera();
+  std::string text = "select a camera";
+  if (i != SIZE_MAX && camera_slot(i)) {
+    text = fmt::format("cam{} {}", i, osr::camera_state_name(osr::app.source[i].state.load()));
+    std::string last;
+    {
+      std::lock_guard<std::mutex> lock(osr::app.notes_mutex);
+      if (!osr::app.source_notes[i].empty())
+        last = osr::app.source_notes[i].back();
+    }
+    if (!last.empty())
+      text += " - " + last;
+  }
+  if (osr::ui != nullptr)
+    osr::ui->set_camera_state(text);
+}
+
+// 2 Hz, on the UI thread: the widget is only ever written from here, and only ever read from the
+// atomics the camera threads publish.
+static void cam_state_poll_cb()
+{
+  update_camera_state_label();
+  if (osr::ui != nullptr)
+    osr::ui->schedule(0.5, [] { cam_state_poll_cb(); }, false);
+}
+
+// ---- the control API's view of this process ---------------------------------------------------
+//
+// The other side of the seam in control_backend.h. Reading is free: a status call only reads atomics
+// a camera thread already publishes. Acting is not, because stopping a camera waits for its muxer to
+// write a footer - so every action is handed to the same worker the buttons use and the request
+// returns "accepted". Widgets are still only touched on the UI thread, through osr::ui->post().
+
+// The per-camera worker cam_control_dispatch keeps: an action that has not finished cannot be
+// overtaken, so a second request for the same camera is refused instead of queued behind a thread
+// that is already leaving.
+static bool camera_action_busy(size_t i)
+{
+  return i < osr::App::kMaxSources && g_camera_control[i].valid()
+         && g_camera_control[i].wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+}
+
+// A session change runs on its own thread for the same reason the Record button does: it can wait
+// for the preview thread, which takes the FLTK lock on its way out.
+static std::future<void> g_session_control;
+
+static bool session_action_busy()
+{
+  return g_session_control.valid()
+         && g_session_control.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+}
+
+// Put the panel back in step after the API - rather than a click - started or stopped a session.
+static void sync_session_buttons()
+{
+  const bool recording = osr::app.recording.load();
+  const bool active = osr::app.session_active.load();
+  osr::ui->set_transport_state(recording ? "Stop Recording" : "Start Recording",
+                               !recording,  // one transition at a time, as the button itself does
+                               active ? "Stop Preview" : "Start Preview", !active);
+}
+
+class AppControlBackend final : public osr::control::Backend
+{
+ public:
+  osr::control::RecorderStatus status() override
+  {
+    std::lock_guard<std::mutex> sample_lock(sample_mutex_);
+
+    osr::control::RecorderStatus out;
+    out.session = osr::app.recording.load() ? "recording"
+                  : osr::app.session_active.load() ? "preview"
+                                                   : "idle";
+    out.root = osr::config.root;
+
+    const size_t n = std::min(camera_count(), osr::App::kMaxSources);
+    const gint64 now_us = g_get_monotonic_time();
+    const double elapsed_s = last_sample_us_ == 0 ? 0.0 : (now_us - last_sample_us_) / 1e6;
+    for (size_t i = 0; i < n; ++i) {
+      osr::control::CameraSnapshot cam;
+      cam.index = i;
+      cam.label = i < osr::config.labels.size() && !osr::config.labels[i].empty()
+                      ? osr::config.labels[i]
+                      : fmt::format("cam{}", i);
+      cam.state = osr::camera_state_name(osr::app.source[i].state.load());
+      cam.frames = osr::app.source_frame_counts[i].load(std::memory_order_relaxed);
+      cam.drops = osr::app.source_drop_estimates[i].load(std::memory_order_relaxed);
+      {
+        std::lock_guard<std::mutex> lock(osr::app.source[i].file_mutex);
+        // Only the file of the segment this camera is on now: a stopped camera's last file is a
+        // closed take segment, not where it is writing.
+        if (osr::app.source[i].file_segment == osr::app.source[i].segment.load())
+          cam.file = osr::app.source[i].file;
+      }
+      {
+        std::lock_guard<std::mutex> lock(osr::app.notes_mutex);
+        const auto& notes = osr::app.source_notes[i];
+        for (auto it = notes.rbegin(); it != notes.rend(); ++it) {
+          if (it->find("WARN") != std::string::npos || it->find("Error") != std::string::npos
+              || it->find("gave up") != std::string::npos
+              || it->find("failed") != std::string::npos) {
+            cam.error = *it;
+            break;
+          }
+        }
+      }
+      // The frame counter is cumulative for the whole run, so a rate only exists as a difference
+      // between two calls: the first status after a start reports 0 fps, the next one a real rate.
+      if (elapsed_s > 0.0) {
+        const int64_t delta = static_cast<int64_t>(cam.frames) - static_cast<int64_t>(last_frames_[i]);
+        cam.fps = delta > 0 ? delta / elapsed_s : 0.0;
+        last_fps_[i] = cam.fps;
+      } else {
+        cam.fps = last_fps_[i];
+      }
+      last_frames_[i] = cam.frames;
+
+      out.cameras.push_back(std::move(cam));
+    }
+    last_sample_us_ = now_us;
+    return out;
+  }
+
+  bool camera_start(size_t i, std::string& reason) override
+  {
+    if (!camera_slot(i)) {
+      reason = fmt::format("no camera {}", i);
+      return false;
+    }
+    if (!osr::app.session_active.load()) {
+      reason = "no session is running";
+      return false;
+    }
+    const int state = osr::app.source[i].state.load();
+    if (!osr::camera_can_start(state)) {
+      reason = fmt::format("camera {} is {}", i, osr::camera_state_name(state));
+      return false;
+    }
+    if (camera_action_busy(i)) {
+      reason = fmt::format("camera {} has an action still finishing", i);
+      return false;
+    }
+    cam_control_dispatch(i, CamAction::Start);
+    return true;
+  }
+
+  bool camera_stop(size_t i, std::string& reason) override
+  {
+    if (!camera_slot(i)) {
+      reason = fmt::format("no camera {}", i);
+      return false;
+    }
+    const int state = osr::app.source[i].state.load();
+    if (!osr::camera_is_active(state)) {
+      reason = fmt::format("camera {} is {}", i, osr::camera_state_name(state));
+      return false;
+    }
+    if (camera_action_busy(i)) {
+      reason = fmt::format("camera {} has an action still finishing", i);
+      return false;
+    }
+    cam_control_dispatch(i, CamAction::Stop);
+    return true;
+  }
+
+  bool camera_restart(size_t i, std::string& reason) override
+  {
+    if (!camera_slot(i)) {
+      reason = fmt::format("no camera {}", i);
+      return false;
+    }
+    if (!osr::app.session_active.load()) {
+      reason = "no session is running";
+      return false;
+    }
+    if (camera_action_busy(i)) {
+      reason = fmt::format("camera {} has an action still finishing", i);
+      return false;
+    }
+    cam_control_dispatch(i, CamAction::Restart);
+    return true;
+  }
+
+  bool session_start(bool record, std::string& reason) override
+  {
+    if (camera_count() == 0) {
+      reason = "no cameras in the session";
+      return false;
+    }
+    if (osr::app.recording.load()) {
+      reason = "already recording";
+      return false;
+    }
+    if (!record && osr::app.session_active.load()) {
+      reason = "a session is already running";
+      return false;
+    }
+    if (session_action_busy()) {
+      reason = "a session change is still finishing";
+      return false;
+    }
+    g_session_control = std::async(std::launch::async, [record] {
+      if (osr::app.shutdown_thread.valid())
+        osr::app.shutdown_thread.wait();
+      if (record) {
+        record_transition();  // the Record button's own path, preview and disk guard included
+      } else {
+        if (!osr::app.session_active.load() && !start_session(false))
+          return;
+        start_preview();
+      }
+      osr::ui->post([] { sync_session_buttons(); });
+    });
+    return true;
+  }
+
+  bool session_stop(std::string& reason) override
+  {
+    if (!osr::app.session_active.load() && !osr::app.recording.load()) {
+      reason = "no session is running";
+      return false;
+    }
+    if (session_action_busy()) {
+      reason = "a session change is still finishing";
+      return false;
+    }
+    g_session_control = std::async(std::launch::async, [] {
+      stop_session();  // the Stop button's path: every camera finalises its own file
+      osr::ui->post([] { sync_session_buttons(); });
+    });
+    return true;
+  }
+
+  bool config_reload(std::string& reason) override
+  {
+    if (osr::app.session_active.load() || osr::app.recording.load()) {
+      reason = "stop the session before reloading the session file";
+      return false;
+    }
+    // session.conf rebuilds the camera list, which is the UI thread's own state: queue it there.
+    osr::ui->post([] { load_session(); });
+    return true;
+  }
+
+ private:
+  std::mutex sample_mutex_;  // fifo status calls come from the HTTP layer's threads
+  gint64 last_sample_us_ = 0;
+  std::uint64_t last_frames_[osr::App::kMaxSources] = {};
+  double last_fps_[osr::App::kMaxSources] = {};
+};
+
+namespace osr
+{
+
+control::Backend& control_backend()
+{
+  // One recorder, one backend. The HTTP server and the absolute state it reports are both this
+  // object's, and a front end that wants to hand it to a pane gets the same one run_app() serves.
+  static AppControlBackend backend;
+  return backend;
+}
+
+namespace
+{
+
+// Everything the window's own chrome can ask for. The FLTK .fl's buttons and the Qt console's header
+// both end up here; a toolkit that has no button for one leaves it null (never a fake).
+RecorderUi::Actions recorder_actions()
+{
+  RecorderUi::Actions actions;
+  actions.refresh_sources = [] { refresh_sources_action(); };
+  actions.add_source = [] { add_source_action(); };
+  actions.remove_source = [] { remove_source_action(); };
+  actions.preview = [] { preview_button_action(); };
+  actions.record = [] { record_button_action(); };
+  actions.stop = [] { stop_button_action(); };
+  actions.camera = [](int action) { camera_button_action(action); };
+  actions.device_selected = [](DeviceSlot slot, int index) { device_selected(slot, index); };
+  actions.add_audio_track = [] { add_audio_device_action(); };
+  actions.drop_audio_track = [] { drop_audio_device_action(); };
+  // The two JPEG XS panes are the FLTK console's; the Qt front end leaves these unset rather than
+  // offering a button that does nothing (see qt_recorder_ui).
+  return actions;
+}
+
+}  // namespace
+
+int run_app(int argc, char** argv, RecorderUi& window)
+{
+  osr::ui = &window;
+  osr::app.ui = &window;
+  window.set_actions(recorder_actions());
+
   /* init GStreamer */
   g_setenv("GST_DEBUG", "0", TRUE);
   g_setenv("GST_DEBUG_DUMP_DOT_DIR", "./", TRUE);
@@ -4963,11 +5013,13 @@ auto main() -> int
   osr::verify_mxfmux_plugin();
   osr::verify_htj2k_encoder();
 
-  //   std::thread findDevicesThread(findDevices);
+  // The window exists before a device list is published to it.
+  window.show(argc, argv);
 
-  Fl::lock();
-  initUi();
   findDevices();
+  // The per-camera state label is refreshed from the atomics on the UI thread, never written from a
+  // camera thread: the widgets belong to this thread alone.
+  window.schedule(0.5, [] { cam_state_poll_cb(); }, false);
 
   // SIGTERM is what `systemctl --user stop` sends. Route it through the loop so the shutdown below
   // runs - finalising every take - instead of the process dying with truncated files.
@@ -4977,9 +5029,19 @@ auto main() -> int
   sigemptyset(&shutdown_action.sa_mask);
   sigaction(SIGTERM, &shutdown_action, nullptr);
   sigaction(SIGINT, &shutdown_action, nullptr);
-  Fl::add_timeout(0.1, shutdown_poll, nullptr);
+  window.schedule(0.1, [] { shutdown_poll(); }, false);
 
-  const int result = Fl::run();
+  // The control API: the same actions the buttons call, on the loopback only. A port already in use
+  // must never stop a take, so a failed bind is logged and the window carries on.
+  control::Backend& backend = control_backend();
+  const int control_api_port = control::control_port();
+  if (control::start_server(backend, control_api_port))
+    logAppend(fmt::format("control API: http://127.0.0.1:{}/api/status", control_api_port));
+  else
+    logAppend(fmt::format("control API: 127.0.0.1:{} is taken - the window still works, curl does not",
+                          control_api_port));
+
+  const int result = window.run();
 
   // A signal-driven shutdown has already stopped the session on a worker thread, with the event loop
   // still running (see shutdown_poll); only the join is left. Otherwise stop everything here, so every
@@ -4999,3 +5061,5 @@ auto main() -> int
 
   return result;
 }
+
+}  // namespace osr

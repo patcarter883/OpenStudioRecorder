@@ -1,0 +1,326 @@
+/* The recorder's half of the rig console: the encoder's 004 palette, plus the pieces the
+ * 005 recorder sketch needs (a wider rail, a state chip with three states, a log strip with
+ * category tabs and a filter). Keep the two apps' colour values identical - they sit on the
+ * same desk. */
+
+QMainWindow,
+QWidget {
+    background: #0e1114;
+    color: #dbe2e8;
+    font-size: 13px;
+}
+
+QWidget#header {
+    background: #0e1114;
+    border-bottom: 1px solid #242a31;
+}
+
+QWidget#rail {
+    background: #0c0f12;
+    border-right: 1px solid #242a31;
+}
+
+QLabel#mark {
+    background: #10262e;
+    border: 1px solid #1c4a58;
+    border-radius: 8px;
+    color: #35c8f0;
+    font-weight: 700;
+    font-size: 12px;
+}
+
+/* Descendant selectors: the rail buttons carry distinct object names (railLive/railConfigure) so
+ * tests can find them, which is why this is keyed on the rail, not on a shared object name. */
+QWidget#rail QToolButton {
+    background: transparent;
+    border: 0;
+    border-radius: 8px;
+    color: #78838d;
+    font-size: 13px;
+    padding: 9px 0;
+}
+
+QWidget#rail QToolButton:hover:enabled {
+    background: #171c22;
+    color: #dbe2e8;
+}
+
+QWidget#rail QToolButton:checked {
+    background: #10262e;
+    color: #35c8f0;
+    border: 1px solid #1c4a58;
+}
+
+QWidget#rail QToolButton:disabled {
+    color: #3a4149;
+}
+
+QWidget#railSep {
+    background: #242a31;
+}
+
+QLabel#title {
+    font-size: 15px;
+    font-weight: 600;
+}
+
+QLabel#subtitle {
+    color: #78838d;
+    font-family: "monospace";
+    font-size: 12px;
+}
+
+QLabel#stateChip {
+    background: #0d1f16;
+    border: 1px solid #1f4a32;
+    border-radius: 7px;
+    color: #3ddc84;
+    padding: 4px 10px;
+}
+
+QLabel#stateChip[state="preview"] {
+    background: #10262e;
+    border-color: #1c4a58;
+    color: #35c8f0;
+}
+
+QLabel#stateChip[state="idle"] {
+    background: #1a1f24;
+    border-color: #2f363e;
+    color: #8b959e;
+}
+
+QPushButton {
+    background: #1d2329;
+    border: 1px solid #2f363e;
+    border-radius: 6px;
+    color: #dbe2e8;
+    padding: 6px 12px;
+    font-size: 12.5px;
+}
+
+QPushButton:hover:enabled {
+    background: #242c34;
+    border-color: #3b444e;
+}
+
+QPushButton:disabled {
+    background: #16191d;
+    border-color: #242a31;
+    color: #566169;
+}
+
+QPushButton[action="primary"] {
+    background: #0f3d4b;
+    border: 1px solid #1a6a80;
+    border-radius: 7px;
+    color: #bdf0ff;
+    font-weight: 600;
+    padding: 5px 16px;
+}
+
+QPushButton[action="primary"]:hover:enabled {
+    background: #14505f;
+    border-color: #227f99;
+}
+
+QPushButton[action="primary"]:disabled {
+    background: #16191d;
+    border-color: #242a31;
+    color: #4a545d;
+}
+
+QPushButton[action="stop"] {
+    background: #401414;
+    border: 1px solid #7a2222;
+    border-radius: 7px;
+    color: #ffc9c9;
+    font-weight: 600;
+    padding: 5px 16px;
+}
+
+QPushButton[action="stop"]:hover:enabled {
+    background: #4d1818;
+    border-color: #933030;
+}
+
+QPushButton[action="stop"]:disabled {
+    background: #161314;
+    border-color: #2a2021;
+    color: #4a545d;
+}
+
+QLabel#sectionTitle {
+    color: #78838d;
+    font-size: 11px;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+}
+
+QLabel#placeholderTitle {
+    color: #dbe2e8;
+    font-size: 15px;
+    font-weight: 600;
+}
+
+QLabel#placeholderBody {
+    color: #78838d;
+    font-size: 12.5px;
+}
+
+QTabBar#tabRow::tab,
+QTabBar#logTabs::tab {
+    background: transparent;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    color: #8b959e;
+    padding: 8px 12px;
+}
+
+QTabBar#tabRow::tab:selected,
+QTabBar#logTabs::tab:selected {
+    border-bottom-color: #35c8f0;
+    color: #dbe2e8;
+}
+
+QTabBar#tabRow::tab:hover:!selected,
+QTabBar#logTabs::tab:hover:!selected {
+    color: #b8c2cb;
+}
+
+QWidget#logStrip {
+    background: #12161a;
+    border-top: 1px solid #242a31;
+}
+
+QLineEdit#logFilter {
+    background: #0f1317;
+    border: 1px solid #242a31;
+    border-radius: 6px;
+    color: #a8b2bb;
+    padding: 3px 8px;
+    font-family: "monospace";
+    font-size: 12px;
+}
+
+QLineEdit#logFilter:focus {
+    border-color: #1c4a58;
+}
+
+QPlainTextEdit {
+    background: #0f1317;
+    border: 1px solid #242a31;
+    border-radius: 6px;
+    color: #a8b2bb;
+    font-family: "monospace";
+    font-size: 12px;
+    selection-background-color: #1c4a58;
+}
+
+/* The log strip is the shell's own furniture, so it is styled here and not by the panes. Everything
+ * inside #logStrip is scoped: the pane pages carry their own stylesheet, and nothing in the strip may
+ * fall back to the light platform palette. Review finding: the strip rendered light with a blank
+ * panel while the rest of the console was dark. */
+QWidget#logStrip,
+QStackedWidget#logPages {
+    background: #12161a;
+    color: #a8b2bb;
+}
+
+QWidget#logStrip QTabBar#logTabs {
+    background: transparent;
+    border: 0;
+}
+
+QWidget#logStrip QTabBar#logTabs::tab {
+    background: transparent;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    color: #8b959e;
+    padding: 6px 12px;
+}
+
+QWidget#logStrip QTabBar#logTabs::tab:selected {
+    border-bottom-color: #35c8f0;
+    color: #dbe2e8;
+}
+
+QWidget#logStrip QTabBar#logTabs::tab:hover:!selected {
+    color: #b8c2cb;
+}
+
+/* The tab bar's scroll arrows, when the strip is too narrow for three tabs. */
+QWidget#logStrip QTabBar#logTabs QToolButton {
+    background: #12161a;
+    border: 0;
+    color: #78838d;
+}
+
+QWidget#logStrip QLineEdit,
+QLineEdit#logFilter {
+    background: #0f1317;
+    border: 1px solid #242a31;
+    border-radius: 6px;
+    color: #a8b2bb;
+    padding: 3px 8px;
+    font-family: "monospace";
+    font-size: 12px;
+    selection-background-color: #1c4a58;
+}
+
+QWidget#logStrip QLineEdit:focus,
+QLineEdit#logFilter:focus {
+    border-color: #1c4a58;
+}
+
+QWidget#logStrip QPlainTextEdit,
+QWidget#logStrip QTextEdit,
+QPlainTextEdit#logSession,
+QPlainTextEdit#logCameras,
+QPlainTextEdit#logEncoder {
+    background: #0f1317;
+    border: 1px solid #242a31;
+    border-radius: 6px;
+    color: #a8b2bb;
+    font-family: "monospace";
+    font-size: 12px;
+    selection-background-color: #1c4a58;
+    selection-color: #dbe2e8;
+}
+
+QStatusBar {
+    background: #0c0f12;
+    border-top: 1px solid #242a31;
+    color: #78838d;
+}
+
+QStatusBar::item {
+    border: 0;
+}
+
+QLabel#statusMessage {
+    color: #78838d;
+    font-size: 12px;
+}
+
+QScrollBar:vertical {
+    background: transparent;
+    width: 9px;
+    margin: 0;
+}
+
+QScrollBar::handle:vertical {
+    background: #2b333b;
+    border-radius: 9px;
+    min-height: 24px;
+}
+
+QScrollBar::add-line:vertical,
+QScrollBar::sub-line:vertical {
+    height: 0;
+}
+
+QScrollBar::add-page:vertical,
+QScrollBar::sub-page:vertical {
+    background: transparent;
+}

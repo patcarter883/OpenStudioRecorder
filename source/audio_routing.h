@@ -15,7 +15,10 @@ namespace osr
 // session.conf: v2 carries a source's audio devices in one field, '|'-separated, and '-' when the
 // source has no audio. A v1 file has a single identity and no '|', so it loads as a one-element
 // list - see split_audio_identities().
-constexpr int kSessionVersion = 2;
+//
+// v3 (see session_conf.h) adds the take's `root` line and makes each source's file field a label;
+// v1 and v2 still load, so this number only ever goes up.
+constexpr int kSessionVersion = 3;
 constexpr char kNoAudioField = '-';
 
 inline std::string join_audio_identities(const std::vector<std::string>& identities)

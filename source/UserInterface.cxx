@@ -17,7 +17,7 @@ Fl_Menu_Item UserInterface::menu_quality_select[] = {
 };
 
 UserInterface::UserInterface() {
-  { main_window = new Fl_Double_Window(940, 350, "Open Studio Recorder");
+  { main_window = new Fl_Double_Window(940, 400, "Open Studio Recorder");
     main_window->user_data((void*)(this));
     main_window->align(Fl_Align(FL_ALIGN_CLIP|FL_ALIGN_INSIDE));
     { Fl_Group* o = new Fl_Group(55, 25, 615, 155, "Sources");
@@ -47,6 +47,21 @@ UserInterface::UserInterface() {
       { btn_jxs_controls = new Fl_Button(359, 155, 105, 20, "Controls...");
         btn_jxs_controls->callback((Fl_Callback*)btn_jxs_controls_cb);
       } // Fl_Button* btn_jxs_controls
+      { cam_state_out = new Fl_Output(470, 80, 145, 20);
+        cam_state_out->tooltip("State of the camera selected in the list above");
+      } // Fl_Output* cam_state_out
+      { btn_cam_start = new Fl_Button(470, 105, 145, 20, "Start Cam");
+        btn_cam_start->tooltip("Start the camera selected in the list above");
+        btn_cam_start->callback((Fl_Callback*)cam_start_cb);
+      } // Fl_Button* btn_cam_start
+      { btn_cam_stop = new Fl_Button(470, 130, 145, 20, "Stop Cam");
+        btn_cam_stop->tooltip("Stop the camera selected in the list - the others keep recording");
+        btn_cam_stop->callback((Fl_Callback*)cam_stop_cb);
+      } // Fl_Button* btn_cam_stop
+      { btn_cam_restart = new Fl_Button(470, 155, 145, 20, "Restart Cam");
+        btn_cam_restart->tooltip("Stop the selected camera, then start it on the next segment number");
+        btn_cam_restart->callback((Fl_Callback*)cam_restart_cb);
+      } // Fl_Button* btn_cam_restart
       o->end();
     } // Fl_Group* o
     { Fl_Group* o = new Fl_Group(55, 205, 615, 120, "Recording Settings");
@@ -71,6 +86,24 @@ UserInterface::UserInterface() {
     } // Fl_Button* btn_stop
     { logDisplay = new Fl_Text_Display(490, 65, 440, 275, "Log");
     } // Fl_Text_Display* logDisplay
+    { Fl_Group* o = new Fl_Group(55, 335, 615, 50, "Selected Camera");
+      { cam_state_out = new Fl_Output(119, 340, 295, 20);
+        cam_state_out->tooltip("State of the camera selected in the list above");
+      } // Fl_Output* cam_state_out
+      { btn_cam_start = new Fl_Button(420, 340, 70, 20, "Start");
+        btn_cam_start->tooltip("Start the camera selected in the list above");
+        btn_cam_start->callback((Fl_Callback*)cam_start_cb);
+      } // Fl_Button* btn_cam_start
+      { btn_cam_stop = new Fl_Button(494, 340, 70, 20, "Stop");
+        btn_cam_stop->tooltip("Stop the camera selected in the list - the others keep recording");
+        btn_cam_stop->callback((Fl_Callback*)cam_stop_cb);
+      } // Fl_Button* btn_cam_stop
+      { btn_cam_restart = new Fl_Button(568, 340, 100, 20, "Restart");
+        btn_cam_restart->tooltip("Stop the selected camera, then start it on the next segment number");
+        btn_cam_restart->callback((Fl_Callback*)cam_restart_cb);
+      } // Fl_Button* btn_cam_restart
+      o->end();
+    } // Fl_Group* o
     main_window->end();
   } // Fl_Double_Window* main_window
 }
