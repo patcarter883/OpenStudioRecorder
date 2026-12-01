@@ -1285,6 +1285,35 @@ void configure_panes::showEvent(QShowEvent* event)
   refresh_disk();
 }
 
+void configure_panes::refresh_from_config()
+{
+  rebuild_roster();
+  rebuild_audio_tracks();
+  rebuild_jxs_cameras();
+  refresh_derived();
+}
+
+int configure_panes::current_slot() const
+{
+  if (roster_ == nullptr || roster_->currentRow() < 0)
+  {
+    return -1;
+  }
+  return roster_->currentRow();
+}
+
+void configure_panes::select_slot(int slot)
+{
+  if (roster_ == nullptr)
+  {
+    return;
+  }
+  if (slot >= 0 && slot < roster_->rowCount())
+  {
+    roster_->setCurrentCell(slot, 0);
+  }
+}
+
 int configure_panes::slot_count() const
 {
   if (config_ == nullptr)
@@ -1323,7 +1352,7 @@ void configure_panes::ensure_labels()
   {
     return;
   }
-  // NB: Xlib (pulled in by main.h -> FLTK) defines `slots` as a macro.
+  // NB: Xlib (which any main.h consumer may drag in) defines `slots` as a macro.
   const std::size_t wanted = static_cast<std::size_t>(slot_count());
   while (config_->labels.size() < wanted)
   {

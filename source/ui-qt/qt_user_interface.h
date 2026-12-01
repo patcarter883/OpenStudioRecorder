@@ -9,8 +9,8 @@
 
 #include "control_backend.h"
 
-// The Qt build gets its own definition of this symbol (see log_sink.cpp); the FLTK build keeps
-// main.cpp's. Declaring it here lets anything in the Qt front end log the way the recorder does.
+// The recorder's one log entry point (main.cpp, in both binaries): it writes the process log file and
+// hands the line to this window. Declared here so the Qt front end logs the way the recorder does.
 void logAppend(std::string message);
 
 class QApplication;
@@ -29,6 +29,12 @@ class QWidget;
 namespace osr
 {
 struct Config;
+class RecorderUi;
+}
+
+namespace osr::control
+{
+class Backend;
 }
 
 // The Qt console: the shell only. The panes themselves are the two extension points
@@ -68,6 +74,20 @@ class qt_user_interface
   // One line into the log strip, categorised and filtered. Safe from any thread: it queues.
   void append_log(const std::string& message);
 
+  // ---- the recorder's own surface (qt_recorder_ui) ------------------------------------------
+  // The transport buttons as the recorder states them: labels are the recorder's, enablement is the
+  // recorder's. Once this is called the 400 ms status poll keeps the chips and the panes in step but
+  // stops re-deriving the buttons: the recorder knows about a transition in flight and the poll does
+  // not.
+  void apply_transport(const std::string& record_label, bool record_enabled,
+                       const std::string& preview_label, bool preview_enabled);
+  // The selected camera's state line, under the subtitle.
+  void set_camera_state(const std::string& text);
+  // Rebuilds the Configure page from osr::Config (the recorder's one copy).
+  void refresh_configure();
+  int selected_source() const;
+  void select_source(int slot);
+
  private:
   struct log_store;  // defined in the .cpp: the strip's lines, categories and filter
 
@@ -92,6 +112,8 @@ class qt_user_interface
   std::unique_ptr<QMainWindow> window_;
   QLabel* state_chip_ = nullptr;
   QLabel* subtitle_ = nullptr;
+  QLabel* camera_state_ = nullptr;
+  bool transport_owned_ = false;   // the recorder drives the buttons; the poll leaves them alone
   QPushButton* start_preview_ = nullptr;
   QPushButton* start_take_ = nullptr;
   QPushButton* stop_take_ = nullptr;
@@ -104,4 +126,5 @@ class qt_user_interface
   QPlainTextEdit* log_views_[3] = {nullptr, nullptr, nullptr};
   std::unique_ptr<log_store> logs_;
   QTimer* poll_ = nullptr;
+  class configure_panes* configure_ = nullptr;
 };

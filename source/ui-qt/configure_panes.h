@@ -48,6 +48,15 @@ class configure_panes : public QWidget
   void set_session_state(const QString& state);
   const QString& session_state() const { return state_; }
 
+  // Rebuilds the whole page from osr::Config. The shell calls it when the recorder's camera set
+  // changes (a source added, a session reloaded): the page keeps no copy, so there is nothing else
+  // to update.
+  void refresh_from_config();
+
+  // The roster's selection, 0-based; -1 when there is none.
+  int current_slot() const;
+  void select_slot(int slot);
+
   // Called after every write into osr::Config. Unset means "nothing persists" - the page still
   // edits the live Config, it just does not claim the change was stored.
   void set_save_callback(std::function<void()> save);

@@ -56,12 +56,5 @@ void log_append(const std::string& message)
 
 }  // namespace osr::ui
 
-// The Qt build's definition of the recorder's one log entry point. main.cpp's own definition is
-// FLTK-bound (Fl::awake writes the widget), so it cannot be reused here; this is the port of it.
-// The file log stays in main.cpp and is NOT duplicated - one writer, one file.
-#ifdef OSR_UI_QT_BUILD
-void logAppend(std::string message)
-{
-  osr::ui::log_append(message);
-}
-#endif
+// logAppend() itself is main.cpp's, in both binaries: the recorder writes the process log file and
+// hands the line to whichever window is up. Nothing here duplicates it.

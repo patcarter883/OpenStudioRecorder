@@ -147,7 +147,8 @@ void qt_user_interface::build_shell()
   pages_->setObjectName(QStringLiteral("pages"));
   // The two extension points. Each is its own translation unit: the shell never edits their bodies.
   pages_->addWidget(new live_panes(backend_, pages_));
-  pages_->addWidget(new configure_panes(backend_, config_, pages_));
+  configure_ = new configure_panes(backend_, config_, pages_);
+  pages_->addWidget(configure_);
   pages_->setCurrentIndex(0);
   body_row->addWidget(pages_, 1);
 
@@ -172,6 +173,11 @@ QWidget* qt_user_interface::build_header()
   subtitle_ = new QLabel(QStringLiteral("no session"), header);
   subtitle_->setObjectName(QStringLiteral("subtitle"));
   row->addWidget(subtitle_);
+
+  // The selected camera's own state, as the recorder reports it. Never derived from a button.
+  camera_state_ = new QLabel(QString(), header);
+  camera_state_->setObjectName(QStringLiteral("cameraState"));
+  row->addWidget(camera_state_);
   row->addStretch(1);
 
   // The one place the session state is stated. Its QSS is keyed on the `state` property, so a
@@ -372,7 +378,10 @@ void qt_user_interface::show()
 
 int qt_user_interface::run()
 {
-  return app_ == nullptr ? 0 : app_->exec();
+  // The loop belongs to whichever QApplication exists - this shell's own, or one the entry point
+  // made with the real argv before the window was built.
+  auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+  return app == nullptr ? 0 : app->exec();
 }
 
 QWidget* qt_user_interface::window() const
@@ -500,20 +509,25 @@ void qt_user_interface::apply_status(const osr::control::RecorderStatus& status)
                                      : QStringLiteral("%1 cameras").arg(cameras);
   subtitle_->setText(root.isEmpty() ? count : QStringLiteral("%1 · %2").arg(root, count));
 
-  // Enablement comes from the status document, never from the click that asked for it.
-  start_preview_->setEnabled(idle);
-  start_preview_->setToolTip(
-      idle ? QStringLiteral("Open a preview session without writing files.")
-           : recording ? QStringLiteral("A take is recording.")
-                       : QStringLiteral("A preview is already running."));
+  // Enablement comes from the status document, never from the click that asked for it - unless the
+  // recorder itself has spoken (qt_recorder_ui): it knows about a transition in flight and this poll
+  // does not. The chips above are still the status document's either way.
+  if (!transport_owned_)
+  {
+    start_preview_->setEnabled(idle);
+    start_preview_->setToolTip(
+        idle ? QStringLiteral("Open a preview session without writing files.")
+             : recording ? QStringLiteral("A take is recording.")
+                         : QStringLiteral("A preview is already running."));
 
-  start_take_->setEnabled(idle || preview);
-  start_take_->setToolTip(recording ? QStringLiteral("A take is already recording.")
-                                    : QStringLiteral("Record every camera into the take root."));
+    start_take_->setEnabled(idle || preview);
+    start_take_->setToolTip(recording ? QStringLiteral("A take is already recording.")
+                                      : QStringLiteral("Record every camera into the take root."));
 
-  stop_take_->setEnabled(!idle);
-  stop_take_->setToolTip(!idle ? QStringLiteral("Stop the session; every camera finalises its file.")
-                               : QStringLiteral("Nothing is running."));
+    stop_take_->setEnabled(!idle);
+    stop_take_->setToolTip(!idle ? QStringLiteral("Stop the session; every camera finalises its file.")
+                                 : QStringLiteral("Nothing is running."));
+  }
 
   // The sketch's rule: the configuration is locked for the duration of a take.
   rail_configure_->setEnabled(!recording);
@@ -535,6 +549,53 @@ void qt_user_interface::apply_chip(const QString& text, const char* state)
   // A dynamic property only restyles when the widget is unpolished and polished again.
   state_chip_->style()->unpolish(state_chip_);
   state_chip_->style()->polish(state_chip_);
+}
+
+void qt_user_interface::apply_transport(const std::string& record_label, bool record_enabled,
+                                        const std::string& preview_label, bool preview_enabled)
+{
+  transport_owned_ = true;
+  // The recorder's labels are the FLTK panel's ("Start Preview" / "Stop Preview"). The console's own
+  // verbs are lower case; the meaning is the recorder's.
+  const bool previewing = preview_label.find("Stop") != std::string::npos;
+  const bool recording = record_label.find("Stop") != std::string::npos;
+  start_preview_->setText(previewing ? QStringLiteral("Stop preview")
+                                     : QStringLiteral("Start preview"));
+  start_preview_->setEnabled(preview_enabled);
+  start_take_->setEnabled(record_enabled);
+  start_take_->setText(QStringLiteral("Start take"));
+  stop_take_->setEnabled(recording || previewing);
+  start_take_->setToolTip(recording ? QStringLiteral("A take is already recording.")
+                                    : QStringLiteral("Record every camera into the take root."));
+  stop_take_->setToolTip(recording || previewing
+                             ? QStringLiteral("Stop the session; every camera finalises its file.")
+                             : QStringLiteral("Nothing is running."));
+}
+
+void qt_user_interface::set_camera_state(const std::string& text)
+{
+  camera_state_->setText(QString::fromStdString(text));
+}
+
+void qt_user_interface::refresh_configure()
+{
+  if (configure_ != nullptr)
+  {
+    configure_->refresh_from_config();
+  }
+}
+
+int qt_user_interface::selected_source() const
+{
+  return configure_ != nullptr ? configure_->current_slot() : -1;
+}
+
+void qt_user_interface::select_source(int slot)
+{
+  if (configure_ != nullptr)
+  {
+    configure_->select_slot(slot);
+  }
 }
 
 void qt_user_interface::run_action(const char* what,
