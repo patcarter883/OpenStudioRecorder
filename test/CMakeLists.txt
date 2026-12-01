@@ -20,7 +20,8 @@ add_executable(OpenStudioRecorder_test
     source/pipeline_reuse_test.cpp
     source/camera_control_test.cpp
     source/control_api_test.cpp
-    source/stall_policy_test.cpp)
+    source/stall_policy_test.cpp
+    source/single_instance_test.cpp)
 target_link_libraries(
     OpenStudioRecorder_test PRIVATE
     OpenStudioRecorder_lib
@@ -31,6 +32,9 @@ target_link_libraries(
     PkgConfig::gstreamer-app
 )
 target_compile_features(OpenStudioRecorder_test PRIVATE cxx_std_20)
+target_include_directories(
+    OpenStudioRecorder_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/../source)
 
 catch_discover_tests(OpenStudioRecorder_test)
 

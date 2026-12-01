@@ -39,6 +39,7 @@
 #include "control_server.h"  // the localhost control API: 127.0.0.1 only, the same actions as the buttons
 #include "recorder_core.h"  // run_app() and the JPEG XS camera core the FLTK panes call
 #include "recorder_ui.h"    // the toolkit-neutral window this file drives
+#include "single_instance.h"  // one recorder per session: a second copy fights for the same cameras
 
 #include <gst/net/gstnet.h>
 #include <gst/video/video.h>  // GstVideoInfo, for the match tap's decoded YUY2 geometry; and
@@ -2880,17 +2881,20 @@ static GstElement* build_capture_pipeline(size_t i)
         gst_structure_get_string(video_device_props, OSR_VIDEO_SRC_PROP);
     if (!video_device_path)
       video_device_path = gst_structure_get_string(video_device_props, "device.name");
-    // rtc: the timecode is anchored to the system clock (per frame, with a 250 ms drift resync),
-    // so every camera's file in a take shares one TC origin - multicam sync works and a
+    // rtc: every camera's file in a take shares one TC origin, so multicam sync works and a
     // restarted segment keeps its true position in the take. Metadata only: the stamper never
     // touches PTS, so muxing, A/V sync and the muxer's indexing are unaffected.
+    // videorate before the stamper is what makes that true: timecodestamper COUNTS frames and
+    // the MXF timecode track counts edit units, so a source that loses a frame would shift
+    // every later timecode by 1/fps and drift away from its sibling cameras and its own audio.
+    // Rate-correcting here holds the last frame instead, so frames written == elapsed x fps.
     // The colour of this leg is the DEVICE's, never this file's: v4l2src validates the colorimetry
     // named here against the device's own and refuses the stream when they differ ("Device
     // '/dev/video0' does not support bt709 colorimetry" -> not-negotiated), so a constant here does
     // not re-tag the samples, it stops the camera. Stating none leaves the device's own statement on
     // the wire, which is what the consumer legs then declare (see declared_caps_for_camera).
     pipelineStr += fmt::format(
-        "{} ! {} ! timecodestamper auto-resync=false  set=always source=rtc ! ",
+        "{} ! {} ! videorate ! timecodestamper auto-resync=false  set=always source=rtc ! ",
         video_source_element(osr::config.video_sources[i]),
         make_video_caps_string_without_colorimetry());
 
@@ -3114,7 +3118,7 @@ static void jxs_pad_added(GstElement* demux, GstPad* pad, gpointer user)
           "! filesink location={} sync=false "
           "jvt. ! queue max-size-time={} ! videoconvert "
           "! capsfilter caps=\"{}\""
-          " ! timecodestamper auto-resync=false set=always source=rtc "
+          " ! videorate ! timecodestamper auto-resync=false set=always source=rtc "
           "! queue",
           escape(mkv_file.c_str(), {' '}, '\\'), osr::config.max_buffer_time,
           jxs_video_branch_caps(i));
@@ -3123,7 +3127,7 @@ static void jxs_pad_added(GstElement* demux, GstPad* pad, gpointer user)
           "queue max-size-buffers=8 ! capsfilter caps=\"image/x-jxsc,sampling=(string)YCbCr-4:2:0\" "
           "! svtjpegxsdec ! videoconvert "
           "! capsfilter caps=\"{}\""
-          " ! timecodestamper auto-resync=false set=always source=rtc "
+          " ! videorate ! timecodestamper auto-resync=false set=always source=rtc "
           "! queue max-size-time={}",
           jxs_video_branch_caps(i), osr::config.max_buffer_time);
     }
@@ -4990,6 +4994,27 @@ int run_app(int argc, char** argv, RecorderUi& window)
   osr::ui = &window;
   osr::app.ui = &window;
   window.set_actions(recorder_actions());
+
+  /* One instance per session: a second copy opens the same cameras, the same session file and the
+   * same take names. Exit 0 on collision so a service unit with Restart=on-failure does not bounce
+   * it in a loop. */
+  const std::string lock_path = osr::default_lock_path();
+  long lock_holder = 0;
+  const int instance_lock = osr::acquire_single_instance_lock(lock_path.c_str(), &lock_holder);
+  if (instance_lock == osr::kSingleInstanceBusy) {
+    const std::string holder = lock_holder > 0 ? " (pid " + std::to_string(lock_holder) + ")" : "";
+    std::fprintf(stderr,
+        "OpenStudioRecorder is already running%s. Refusing to start a second instance: two copies "
+        "fight over the same capture devices, session file and take filenames.\n",
+        holder.c_str());
+    return 0;
+  }
+  if (instance_lock == osr::kSingleInstanceNoLock) {
+    std::fprintf(stderr,
+        "OpenStudioRecorder: could not create the instance lock at %s - starting without the "
+        "single-instance guard.\n",
+        lock_path.c_str());
+  }
 
   /* init GStreamer */
   g_setenv("GST_DEBUG", "0", TRUE);

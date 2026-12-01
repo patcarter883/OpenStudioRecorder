@@ -35,45 +35,42 @@ Read MXF timecode with `ffmpeg -i` — **`ffprobe` cannot display it** and will 
 
 ## `0004-mxfmux-index-gaps-segments-and-discontinuities.patch`
 
-**What it fixes.** Three defects in the index path of `gst_mxf_mux_handle_buffer` — the part of the
-element that was never finished. Upstream `main` is byte-identical to 1.28.6 here and carries all
-three, and no MR or issue exists for any of them.
+**What it fixes.** Three defects in the index table writer, all visible once a source
+drops frames or restarts:
 
-1. **It aborts on a timeline gap.** `MXFIndexEntry.temporal_offset` is a `gint8`, so a position
-   difference beyond ±127 edit units cannot be expressed — and the code asserted instead:
-   `g_assert (index_pos_diff < 127 && index_pos_diff >= -127)`. A dropped-frame burst, an HDMI signal
-   dropout or re-sync, or a clock step of more than ~4.2 s at 30 fps killed the process: no bus error,
-   no EOS, no file footer, every camera in the process lost. It is **not** network-specific — a plain
-   capture pipeline that drops every other frame reproduces it with no transport involved.
-2. **Every index segment after the first claimed position 0.** A new segment copied the previous
-   segment's `index_start_position` instead of advancing by its `index_duration`, so any recording
-   longer than `max_segment_size` (5957 frames — 3 min 19 s at 30 fps) had wrong positions from the
-   second segment on.
-3. **No discontinuity handling.** `sink_event` handled only `TAG` and `CAPS`, and `pad->pos` was reset
-   only by a full element reset, so a source that restarted its timeline (a new segment, or a flush)
-   was indistinguishable from an enormous gap.
+1. On rollover past `G_MAXUINT16 / 11` entries the new segment copied the *previous*
+   segment's `index_start_position`, so every segment after the first claimed position 0 —
+   the index no longer described the file.
+2. A presentation-position difference beyond ±127 edit units (the signed `temporal_offset`
+   field) could not be encoded at all, and upstream had no path for it.
+3. A new segment or a flush was indistinguishable from a gap, so a restarted capture
+   re-based its timeline and got recorded as a backwards jump.
 
-**What the patch does.** A gap beyond ±127 edit units opens a new index table segment at the frame's
-own presentation position and re-bases the pad, so the jump is recorded as an MXF position
-discontinuity. Segment rollover starts at `prev.index_start_position + prev.index_duration`.
-`GST_EVENT_SEGMENT` and `GST_EVENT_FLUSH_STOP` set a per-pad `rebase` flag that the next buffer
-adopts. The assertion is gone — the out-of-range case is handled, not suppressed.
+**What the patch does** (60 added lines):
 
-**Verified** on 1.28.8 with `tools/test-mxfmux-index.sh` (DNxHR, 720p, deterministic cases):
+* `gst_mxf_mux_add_index_segment()` — one constructor for every segment, so rollover
+  (`prev.start + prev.duration`), a jump (the frame's own position) and the first segment
+  all set `index_start_position` correctly.
+* `rebase` flag set on `GST_EVENT_SEGMENT` / `GST_EVENT_FLUSH_STOP`: the next buffer's
+  position is adopted rather than counted as a gap.
+* A jump of ±127 edit units or more starts a new segment at that frame's position and
+  re-bases, so the discontinuity is *recorded* instead of aborting the mux.
 
-| case | stock / 0001-0003 | with 0004 |
-|---|---|---|
-| clean 120 frames | one segment `0..120` | one segment `0..120` |
-| every other frame dropped (400) | SIGABRT, core dumped | completes; segments `0..127`, `254..73` |
-| 6200 frames (rollover) | 2nd segment starts at `0` | 2nd segment starts at `5957` |
+This is the patch that makes a take with dropped frames muxable at all when the gap is
+large; small gaps still produce an index whose positions are the source's, which is why the
+record leg is additionally rate-corrected (see `fix/cfr-record-leg`).
 
-The gap file decodes to exactly the 200 frames that survived, and the 6200-frame file reads 6200
-packets with zero non-monotonic DTS. The patch also applies cleanly to the 1.28.6 source the capture
-box runs.
+**Verified against stock 1.28.9** with a 200-frame stream carrying a deliberate 300-frame
+hole after frame 100 (>127 edit units, i.e. a source losing 10 s): stock aborts
+`assertion failed: (index_pos_diff < 127 && index_pos_diff >= -127)` and dumps core
+(`rc=134`) — the take dies with no footer. With 0004 the same stream exits 0 and the file
+reads back 200 frames with a real timecode.
 
-**Not covered.** Only the first essence stream is indexed, as before (`index_sid`/`body_sid` come from
-essence container 0). That is what a video recorder needs; indexing additional tracks means one index
-table per essence container and is a separate change.
+**Read the result honestly: it records the hole, it does not fill it.** The patched file
+declares `duration=16.667 s` for 6.667 s of essence, because the index now starts a second
+segment at position 400. That is the muxer surviving a discontinuity, not a take that is
+aligned — an index-trusting reader still sees a file longer than its video. Alignment comes
+from rate-correcting the leg (`videorate`), which is why the two changes belong together.
 
 ## Applicability
 
