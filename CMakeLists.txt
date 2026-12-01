@@ -82,6 +82,11 @@ target_link_libraries(OpenStudioRecorder_lib PRIVATE fmt::fmt)
 
 add_executable(OpenStudioRecorder_exe WIN32
     source/main.cpp
+    # The two entry points and the FLTK window behind osr::RecorderUi. main.cpp is toolkit-free now:
+    # these files are the only place the shipped build names an FLTK type.
+    source/fltk_main.cpp
+    source/fltk_recorder_ui.cpp
+    source/fltk_jxs_panes.cpp
     # The localhost control API's listener. The handler it calls lives in the lib; only this file
     # needs the HTTP library.
     source/control_server.cpp

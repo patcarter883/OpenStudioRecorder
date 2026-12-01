@@ -1,7 +1,6 @@
 #pragma once
 
 #include <gst/gst.h>
-#include <FL/Fl.H>
 #include <thread>
 #include <vector>
 #include <future>
@@ -12,7 +11,6 @@
 #include "range_declaration.h"  // osr::RangeMode: the range policy and what each leg declares
 #include "camera_control.h"     // osr::CameraState: one camera's own lifecycle flags
 #include "stall_policy.h"       // osr::StallPolicy: when silence from a camera forces a segment rotation
-#include "UserInterface.h"
 // jxs_controls.h is SELF-GUARDING: its whole body - the control client AND the image-match
 // helper - sits inside an include guard and, for C++, inside extern "C". It is therefore included
 // plainly here, exactly as a C consumer does, and this consumer needs no wrapper of its own. (It
@@ -22,13 +20,12 @@
 // copy carries the fix; the local wrapper was removed with it.)
 #include "jxs_controls.h"  // JC_GROUP_* / JC_MCAST_DEFAULT_PORT and the image-match helper
 
-// Forward declaration of the UI class at global scope so it can be
-// referenced as a pointer inside the osr namespace even if the full
-// definition is not available here.
-class UserInterface;
-
 namespace osr
 {
+
+// The toolkit-neutral window the recorder drives (recorder_ui.h). main.cpp never names a toolkit
+// type: the FLTK and Qt builds each supply one implementation.
+class RecorderUi;
 
 enum class Codec
 {
@@ -188,7 +185,7 @@ struct SourceState
 
 struct App
 {
-  UserInterface* ui;
+  RecorderUi* ui;
 
   GstDeviceMonitor* audio_monitor;
   GstDeviceMonitor* video_monitor;
@@ -262,4 +259,10 @@ struct App
   std::atomic_bool watchdog_should_run = false;
   std::future<void> watchdog_thread;
 };
+
+// The recorder's one configuration and one application state, owned by main.cpp. The FLTK window
+// edits config.codec/quality through its menu callbacks, exactly as it always has; the Qt front end
+// reads the same Config.
+extern Config config;
+extern App app;
 }
