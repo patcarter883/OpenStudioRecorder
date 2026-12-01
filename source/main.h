@@ -11,6 +11,7 @@
 #include <string>
 #include "range_declaration.h"  // osr::RangeMode: the range policy and what each leg declares
 #include "camera_control.h"     // osr::CameraState: one camera's own lifecycle flags
+#include "stall_policy.h"       // osr::StallPolicy: when silence from a camera forces a segment rotation
 #include "UserInterface.h"
 // jxs_controls.h is SELF-GUARDING: its whole body - the control client AND the image-match
 // helper - sits inside an include guard and, for C++, inside extern "C". It is therefore included
@@ -32,7 +33,8 @@ namespace osr
 enum class Codec
 {
   DNxHR,  // avenc_dnxhd -> mxfmux/.mxf
-  ProRes  // avenc_prores_ks -> matroskamux/.mkv
+  ProRes, // avenc_prores_ks -> matroskamux/.mkv
+  HTJ2K   // openjphenc (source/gst-plugin/openjphenc) -> mxfmux/.mxf; royalty-free mezzanine
 };
 
 enum class Quality
@@ -225,6 +227,15 @@ struct App
   // degraded flag) to <clip>.json next to each recording.
   std::atomic<uint64_t> source_frame_counts[kMaxSources] = {};
   std::atomic<int64_t> source_drop_estimates[kMaxSources] = {};
+
+  // Watchdog -> camera thread. The fps watchdog owns the decision that a branch is silent (it is
+  // the only thing ticking while the camera thread blocks on its bus); the camera thread owns the
+  // restart, because it owns the pipelines. A request is consumed once, by that camera's thread.
+  // epoch increments on every rebuild so the watchdog starts its silence clock from the new
+  // segment instead of counting a legitimate restart against the camera.
+  std::atomic_bool source_restart_requested[kMaxSources] = {};
+  std::atomic<int64_t> source_stall_seconds[kMaxSources] = {};
+  std::atomic<uint64_t> source_epoch[kMaxSources] = {};
 
   // Encoder-side accounting: frames leaving each camera's encoder = its file pipeline is really
   // consuming them. The preview's per-source health indicator reads this; a counter that stops
