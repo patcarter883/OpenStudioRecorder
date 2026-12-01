@@ -33,6 +33,17 @@ target_compile_features(OpenStudioRecorder_test PRIVATE cxx_std_20)
 
 catch_discover_tests(OpenStudioRecorder_test)
 
+# The Qt shell with no display: builds the window, feeds it a synthetic RecorderStatus and asserts
+# what the operator would see. Only exists in a Qt build; the FLTK gate is untouched and stays 38.
+if(OSR_UI_QT)
+    add_executable(qt_ui_smoke
+        ${PROJECT_SOURCE_DIR}/../source/ui-qt/qt_ui_smoke.cpp)
+    target_link_libraries(qt_ui_smoke PRIVATE OpenStudioRecorder_ui_qt)
+    target_compile_features(qt_ui_smoke PRIVATE cxx_std_20)
+    add_test(NAME qt-ui-smoke COMMAND qt_ui_smoke)
+    set_tests_properties(qt-ui-smoke PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
+
 # The JPEG XS range declaration, driven through the recorder's own probe glue over the VENDORED
 # parser. Hand-built MPEG-TS wire bytes (both carriage points) - no muxer, no GStreamer, no device.
 add_executable(jxs_ts_colour_test

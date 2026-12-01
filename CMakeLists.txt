@@ -40,6 +40,18 @@ find_package(FLTK CONFIG REQUIRED)
 # The control API's socket layer only: request handling is ours and is tested without this.
 find_package(httplib CONFIG REQUIRED)
 
+# ---- The Qt 6 console (optional) ----
+# OFF is the shipped FLTK build, and with it nothing below runs: the gate is the same 38 tests.
+# ON adds source/ui-qt/ as a separate front end. Qt comes from the SYSTEM (find_package), never
+# from vcpkg: the manifest is the FLTK app's dependency set, and adding Qt to it would rebuild the
+# world for an option that defaults to off.
+#
+# It is a separate executable rather than a swapped translation unit in OpenStudioRecorder_exe
+# because main.cpp is not toolkit-free: it calls Fl::awake/Fl::lock/Fl::run and writes FLTK widgets
+# directly, so it cannot be compiled into a Qt binary. Moving the recorder core behind
+# control::Backend is the refactor that will let one main serve both - see the report.
+option(OSR_UI_QT "Build the Qt 6 console front end (foundation)" OFF)
+
 # ---- Declare library ----
 
 add_library(
@@ -125,6 +137,60 @@ ELSE()
     PkgConfig::gstreamer-video
     PkgConfig::gio)
 ENDIF()
+
+# ---- The Qt console front end ----
+
+if(OSR_UI_QT)
+    find_package(Qt6 COMPONENTS Widgets REQUIRED)
+
+    # The shell and its two pane extension points. Every file a pane owner needs is here and only
+    # here: configure_panes.* and live_panes.* are the whole surface they touch.
+    add_library(
+        OpenStudioRecorder_ui_qt STATIC
+        source/ui-qt/qt_user_interface.cpp
+        source/ui-qt/qt_user_interface.h
+        source/ui-qt/log_sink.cpp
+        source/ui-qt/log_sink.h
+        source/ui-qt/configure_panes.cpp
+        source/ui-qt/configure_panes.h
+        source/ui-qt/live_panes.cpp
+        source/ui-qt/live_panes.h)
+
+    target_include_directories(
+        OpenStudioRecorder_ui_qt PUBLIC
+        "${PROJECT_SOURCE_DIR}/source"
+        # main.h (osr::Config) pulls FLTK and GStreamer headers. They are HEADERS only here: the Qt
+        # target never links FLTK, it just has to be able to include the recorder's own definitions.
+        ${FLTK_INCLUDE_DIRS}
+        ${GSTREAMER_INCLUDE_DIRS})
+
+    target_compile_features(OpenStudioRecorder_ui_qt PUBLIC cxx_std_20)
+    # Only this target's translation units define the Qt build's logAppend; main.cpp's definition is
+    # in the FLTK executable and the two never meet.
+    target_compile_definitions(OpenStudioRecorder_ui_qt PRIVATE OSR_UI_QT_BUILD=1)
+    target_link_libraries(OpenStudioRecorder_ui_qt PUBLIC Qt6::Widgets fmt::fmt)
+    # The theme is a compiled-in resource (:/theme.qss), so the binary does not depend on where the
+    # source tree lives.
+    set_target_properties(OpenStudioRecorder_ui_qt PROPERTIES AUTOMOC ON)
+    qt_add_resources(
+        OpenStudioRecorder_ui_qt "osr_theme"
+        PREFIX "/"
+        BASE "${CMAKE_CURRENT_SOURCE_DIR}/source/ui-qt"
+        FILES source/ui-qt/theme.qss)
+
+    # A runnable shell. Until the recorder core is behind control::Backend this binary carries an
+    # honest "not wired" backend: it shows the real layout and refuses every action with a reason.
+    add_executable(OpenStudioRecorder_qtui WIN32 source/ui-qt/qt_main.cpp)
+    set_property(TARGET OpenStudioRecorder_qtui PROPERTY OUTPUT_NAME "OpenStudioRecorder-qtui")
+    target_compile_features(OpenStudioRecorder_qtui PRIVATE cxx_std_20)
+    target_link_libraries(OpenStudioRecorder_qtui PRIVATE OpenStudioRecorder_ui_qt Qt6::Widgets)
+
+    add_custom_target(
+        run-qtui
+        COMMAND OpenStudioRecorder_qtui
+        VERBATIM)
+    add_dependencies(run-qtui OpenStudioRecorder_qtui)
+endif()
 
 # ---- Install rules ----
 
