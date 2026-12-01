@@ -113,6 +113,53 @@ ELSE()
     PkgConfig::gio)
 ENDIF()
 
+# ---- HTJ2K encoder plugin ----
+# No released GStreamer plugin encodes HTJ2K (JPEG 2000 Part 15): openjpegenc is classic JPEG 2000
+# and OpenJPEG cannot write the HT block coder. The app ships its own element, loaded from
+# <exe dir>/gst-plugins - the same directory the patched mxfmux deploys into.
+#
+# This builds on BOTH platforms. The app is distributed as a Windows package as well as running on
+# the Linux rig, so a codec offered on one only would be a partial product. OpenJPH therefore comes
+# from vcpkg (BSD-2, pinned by the manifest) rather than the host, which keeps the codec identical
+# across the two packages instead of tracking whatever the build machine happens to have.
+find_package(openjph CONFIG REQUIRED)
+if(TARGET openjph::openjph)
+  set(OSR_OPENJPH_TARGET openjph::openjph)
+else()
+  set(OSR_OPENJPH_TARGET openjph)
+endif()
+
+add_library(gstopenjph MODULE source/gst-plugin/openjphenc/gstopenjphenc.cpp)
+target_compile_features(gstopenjph PRIVATE cxx_std_17)
+target_link_libraries(gstopenjph PRIVATE ${OSR_OPENJPH_TARGET})
+if(WIN32)
+  target_include_directories(gstopenjph PRIVATE ${GSTREAMER_INCLUDE_DIRS})
+  target_link_libraries(gstopenjph PRIVATE ${GSTREAMER_LIBRARIES})
+else()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(
+      OSR_PLUGIN_GST REQUIRED IMPORTED_TARGET
+      gstreamer-1.0
+      gstreamer-base-1.0
+      gstreamer-video-1.0)
+  target_link_libraries(gstopenjph PRIVATE PkgConfig::OSR_PLUGIN_GST)
+endif()
+
+set_target_properties(gstopenjph PROPERTIES OUTPUT_NAME "gstopenjph")
+
+# Deploy the plugin beside the executable, where the app looks for its GStreamer plugins. A
+# dedicated ALL target rather than a POST_BUILD: hanging the copy off either the exe (it would not
+# re-run when only the plugin changes) or the plugin (referencing the exe's output directory from
+# the plugin's post-build is a target cycle) leaves a stale .so in the deployed directory.
+add_custom_target(
+    deploy_gstopenjph ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+            $<TARGET_FILE_DIR:OpenStudioRecorder_exe>/gst-plugins
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:gstopenjph>
+            $<TARGET_FILE_DIR:OpenStudioRecorder_exe>/gst-plugins/
+    DEPENDS gstopenjph OpenStudioRecorder_exe
+    COMMENT "Deploying the HTJ2K encoder plugin next to the recorder")
+
 # ---- Install rules ----
 
 if(NOT CMAKE_SKIP_INSTALL_RULES)

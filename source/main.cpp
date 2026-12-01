@@ -95,8 +95,25 @@ static const char* get_codec_element_name(Codec codec)
       return "avenc_dnxhd";
     case Codec::ProRes:
       return "avenc_prores_ks";
+    case Codec::HTJ2K:
+      // Ships with the app (source/gst-plugin/openjphenc), not in the system GStreamer: no
+      // released plugin encodes HTJ2K. gst's openjpegenc is classic JPEG 2000 only.
+      return "openjphenc";
     default:
       return "avenc_dnxhd";
+  }
+}
+
+/* The encoder leg of the record pipeline. `threads=auto` is a gst-libav convention - openjphenc
+ * has no such property - so each codec names its own fragment instead of sharing one format
+ * string with the element name substituted into it. */
+static std::string get_encoder_fragment(Codec codec)
+{
+  switch (codec) {
+    case Codec::HTJ2K:
+      return "openjphenc name=encoder_v";
+    default:
+      return std::string(get_codec_element_name(codec)) + " name=encoder_v threads=auto";
   }
 }
 
@@ -192,6 +209,27 @@ static void verify_mxfmux_plugin()
   gst_object_unref(factory);
 }
 
+/* The HTJ2K encoder ships with the app rather than with the system GStreamer, so it can be absent
+ * for reasons mxfmux never is: a plugin directory that was not deployed, or a build for a platform
+ * that does not carry it. Say so at start-up instead of failing when a take's pipeline is built. */
+static void verify_htj2k_encoder()
+{
+  if (config.codec != Codec::HTJ2K)
+    return;
+
+  GstElementFactory* factory = gst_element_factory_find("openjphenc");
+  if (factory == nullptr) {
+    log("gst: WARNING - openjphenc is not available; HTJ2K recording will fail. Deploy "
+        "libgstopenjph.so beside the binary in gst-plugins/.");
+    return;
+  }
+
+  GstPlugin* plugin = gst_plugin_feature_get_plugin(GST_PLUGIN_FEATURE(factory));
+  const gchar* filename = plugin != nullptr ? gst_plugin_get_filename(plugin) : nullptr;
+  log(fmt::format("gst: openjphenc from '{}'", filename != nullptr ? filename : "?"));
+  gst_object_unref(factory);
+}
+
 static const char* get_muxer_name(Codec codec)
 {
   switch (codec) {
@@ -205,6 +243,10 @@ static const char* get_muxer_name(Codec codec)
       // included - where a QuickTime container cannot carry range at all. Measured on a
       // live camera feed, 2026-10.
       return "matroskamux";
+    case Codec::HTJ2K:
+      // JPEG 2000 rides in MXF as image/x-jpc essence, which the patched mxfmux already
+      // muxes; verified by round-tripping a codestream through it and reading it back.
+      return "mxfmux";
     default:
       return "mxfmux";
   }
@@ -216,6 +258,7 @@ static const char* get_filename_extension(Codec codec)
     case Codec::ProRes:
       return ".mkv";
     case Codec::DNxHR:
+    case Codec::HTJ2K:
       return ".mxf";
     default:
       return ".mxf";
@@ -271,6 +314,27 @@ static int get_setting_for_quality(Quality quality, Codec codec)
   }
 }
 
+/* HTJ2K is quality-targeted rather than profile-based: the encoder takes a quantisation step and a
+ * reversible flag, so it cannot share the integer-profile path above. High is the mathematically
+ * lossless setting - the top of the ladder should mean "the best this codec can do", and the
+ * near-lossless 0.0039 point costs within ~25% of lossless for no benefit anyone can see.
+ * Measured at 1080p 4:2:2 8-bit 30 fps: 0.0625 ~35 Mbit/s, 0.0156 ~105 Mbit/s, reversible ~462. */
+static void apply_encoder_settings(GstElement* encoder, Codec codec, Quality quality)
+{
+  switch (codec) {
+    case Codec::HTJ2K: {
+      const bool lossless = quality == Quality::High;
+      const double qstep = quality == Quality::Low ? 0.0625 : 0.0156;
+      g_object_set(encoder, "reversible", static_cast<gboolean>(lossless), "qstep", qstep,
+                   nullptr);
+      return;
+    }
+    default:
+      g_object_set(encoder, get_quality_name(codec),
+                   get_setting_for_quality(quality, codec), nullptr);
+  }
+}
+
 // The depth of the essence the encoder writes, keyed on the very profile this file selects for
 // it - not a second opinion about the codec. avenc_dnxhd advertises no depth on its src caps, so
 // the muxer cannot read it from the stream; this mapping is the only place that knows it.
@@ -302,6 +366,11 @@ static std::string get_muxer_properties(Codec codec, Quality quality)
       // leave the failure to a parse warning. MKV needs nothing here: it is written as a
       // stream with no index that only exists at EOF, so a kill mid-recording costs the
       // tail rather than the file.
+      return "";
+    case Codec::HTJ2K:
+      // No muxer properties. component-depth exists for the VC-3 descriptor only (that is what the
+      // patched mxfmux documents it as), and a JPEG 2000 codestream declares its own component
+      // depth in its SIZ marker, so the muxer has no need of the hint.
       return "";
     default:
       return "";
@@ -1356,7 +1425,11 @@ static void save_session()
     return;
 
   out << "v\t" << osr::kSessionVersion << "\n";
-  out << "codec\t" << (osr::config.codec == osr::Codec::DNxHR ? "dnxhr" : "prores") << "\n";
+  out << "codec\t"
+      << (osr::config.codec == osr::Codec::DNxHR
+              ? "dnxhr"
+              : osr::config.codec == osr::Codec::ProRes ? "prores" : "htj2k")
+      << "\n";
   out << "quality\t"
       << (osr::config.quality == osr::Quality::Low ? "low"
           : osr::config.quality == osr::Quality::Medium ? "medium" : "high")
@@ -1412,7 +1485,9 @@ static void load_session()
       continue;
 
     if (f[0] == "codec" && f.size() > 1)
-      osr::config.codec = (f[1] == "prores") ? osr::Codec::ProRes : osr::Codec::DNxHR;
+      osr::config.codec = (f[1] == "prores") ? osr::Codec::ProRes
+                          : (f[1] == "htj2k") ? osr::Codec::HTJ2K
+                                              : osr::Codec::DNxHR;
     else if (f[0] == "quality" && f.size() > 1)
       osr::config.quality = (f[1] == "low") ? osr::Quality::Low
                             : (f[1] == "medium") ? osr::Quality::Medium
@@ -1480,13 +1555,42 @@ static void load_session()
 // wrote 927 KB/frame (four cameras, measured 2026-10-20). DNxHR's rate follows pixels and frame rate,
 // not scene content, so the projection is honest; ProRes varies with content and is labelled an
 // estimate.
+static const char* codec_display_name()
+{
+  switch (osr::config.codec) {
+    case osr::Codec::HTJ2K:
+      return "HTJ2K (lossless at High)";
+    case osr::Codec::ProRes:
+      return "ProRes (VBR, estimate)";
+    default:
+      return "DNxHR";
+  }
+}
+
 static double estimated_bytes_per_frame()
 {
-  const bool dnxhr = osr::config.codec == osr::Codec::DNxHR;
-  const double factor = (osr::config.quality == osr::Quality::Low)
-                            ? (dnxhr ? 0.20 : 0.46)
-                        : (osr::config.quality == osr::Quality::Medium) ? 0.66
-                                                                        : 1.00;
+  double factor;
+  if (osr::config.codec == osr::Codec::HTJ2K) {
+    // Measured, 1080p 4:2:2 8-bit 30 fps: qstep 0.0625 ~35 Mbit/s, 0.0156 ~105 Mbit/s,
+    // reversible ~462 Mbit/s -> bytes/frame relative to the 927300 anchor below.
+    switch (osr::config.quality) {
+      case osr::Quality::Low:
+        factor = 0.158;
+        break;
+      case osr::Quality::Medium:
+        factor = 0.472;
+        break;
+      default:
+        factor = 2.077;
+        break;
+    }
+  } else {
+    const bool dnxhr = osr::config.codec == osr::Codec::DNxHR;
+    factor = (osr::config.quality == osr::Quality::Low)
+                 ? (dnxhr ? 0.20 : 0.46)
+             : (osr::config.quality == osr::Quality::Medium) ? 0.66
+                                                            : 1.00;
+  }
   const double pixel_ratio =
       (static_cast<double>(osr::config.v_width) * osr::config.v_height * osr::config.v_framerate)
       / (1920.0 * 1080.0 * 30.0);
@@ -1524,7 +1628,7 @@ static bool disk_guard_for_take()
   logAppend(fmt::format(
       "Space: {} camera(s), projected {:.0f} GB/h total ({:.0f} GB/h each, {}), {:.0f} GB free = ~{:.1f} h",
       cameras, gb_per_hour, gb_per_hour / static_cast<double>(cameras),
-      osr::config.codec == osr::Codec::DNxHR ? "DNxHR" : "ProRes (VBR, estimate)",
+      osr::config.codec == osr::Codec::DNxHR ? "DNxHR" : codec_display_name(),
       free_gb, gb_per_hour > 0.0 ? free_gb / gb_per_hour : 0.0));
 
   if (free_bytes == 0)
@@ -3992,10 +4096,10 @@ static GstElement* build_encode_pipeline(size_t i)
   // specific counts); single-threaded cost 2-3.5x throughput in measurements on both rigs.
   // Frame-threaded output stays in order through the muxer (verified end-to-end).
   pipelineStr += fmt::format(
-      "queue max-size-buffers=3 ! videoconvert ! {} name=encoder_v threads=auto ! queue max-size-time={} ! "
+      "queue max-size-buffers=3 ! videoconvert ! {} ! queue max-size-time={} ! "
       "{} name=mux {}! queue max-size-buffers=3 ! filesink sync=false "
       "async=false location={} ",
-      osr::get_codec_element_name(osr::config.codec),
+      osr::get_encoder_fragment(osr::config.codec),
       osr::config.max_buffer_time,
       osr::get_muxer_name(osr::config.codec),
       osr::get_muxer_properties(osr::config.codec, osr::config.quality) + " ",
@@ -4056,11 +4160,7 @@ static GstElement* build_encode_pipeline(size_t i)
   GstElement* encoder_v = gst_bin_get_by_name(
       GST_BIN(pipeline), "encoder_v");
   if (encoder_v) {
-    g_object_set(
-        encoder_v,
-        osr::get_quality_name(osr::config.codec),
-        osr::get_setting_for_quality(osr::config.quality, osr::config.codec),
-        NULL);
+    osr::apply_encoder_settings(encoder_v, osr::config.codec, osr::config.quality);
     // Count encoded frames for the preview's health indicator: a frozen counter while a take is
     // open means this camera's file side is not receiving anything.
     GstPad* enc_src_pad = gst_element_get_static_pad(encoder_v, "src");
@@ -4861,6 +4961,7 @@ auto main() -> int
   reset_jxs_declared_ranges();
 
   osr::verify_mxfmux_plugin();
+  osr::verify_htj2k_encoder();
 
   //   std::thread findDevicesThread(findDevices);
 
