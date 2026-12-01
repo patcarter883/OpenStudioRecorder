@@ -175,9 +175,21 @@ if(OSR_UI_QT)
     target_include_directories(
         OpenStudioRecorder_ui_qt PUBLIC
         "${PROJECT_SOURCE_DIR}/source"
-        # main.h (osr::Config) pulls GStreamer headers. They are HEADERS here: the Qt console links
-        # the recorder core, never a toolkit's implementation.
-        ${GSTREAMER_INCLUDE_DIRS})
+        # main.h reaches jxs_controls.h through this path; the console only needs the header.
+        "${PROJECT_SOURCE_DIR}/vendor/jxs")
+
+    # main.h (osr::Config) pulls GStreamer headers, and they are HEADERS here: the console links the
+    # recorder core, never a toolkit's implementation. ${GSTREAMER_INCLUDE_DIRS} only exists on the
+    # Windows path, so on Linux ask pkg-config - otherwise a clean build fails on `gst/gst.h` with
+    # nothing but a stale cache to explain why the developer box worked.
+    if(WIN32)
+      target_include_directories(OpenStudioRecorder_ui_qt PUBLIC ${GSTREAMER_INCLUDE_DIRS})
+    else()
+      find_package(PkgConfig REQUIRED)
+      pkg_check_modules(OSR_UI_GST REQUIRED IMPORTED_TARGET
+          gstreamer-1.0 gstreamer-video-1.0)
+      target_link_libraries(OpenStudioRecorder_ui_qt PUBLIC PkgConfig::OSR_UI_GST)
+    endif()
 
     target_compile_features(OpenStudioRecorder_ui_qt PUBLIC cxx_std_20)
     target_link_libraries(OpenStudioRecorder_ui_qt PUBLIC Qt6::Widgets fmt::fmt)
