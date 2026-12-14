@@ -49,39 +49,31 @@ if(OSR_UI_QT)
     set_tests_properties(qt-ui-smoke PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
-# The JPEG XS range declaration, driven through the recorder's own probe glue over the VENDORED
-# parser. Hand-built MPEG-TS wire bytes (both carriage points) - no muxer, no GStreamer, no device.
+# The JPEG XS range declaration, driven through the recorder's own probe glue over the SHARED
+# jxs_ts (jxs-common). Hand-built MPEG-TS wire bytes (both carriage points) - no muxer, no
+# GStreamer, no device.
 add_executable(jxs_ts_colour_test
     tools/jxs_ts_colour_test.c
-    ${PROJECT_SOURCE_DIR}/../source/jxs_range_probe.c
-    ${PROJECT_SOURCE_DIR}/../vendor/jxs/jxs_ts.c
-    ${PROJECT_SOURCE_DIR}/../vendor/jxs/s302m.c)
+    ${PROJECT_SOURCE_DIR}/../source/jxs_range_probe.c)
 target_include_directories(jxs_ts_colour_test PRIVATE
-    ${PROJECT_SOURCE_DIR}/../source
-    ${PROJECT_SOURCE_DIR}/../vendor/jxs)
+    ${PROJECT_SOURCE_DIR}/../source)
+target_link_libraries(jxs_ts_colour_test PRIVATE jxs-common::jxs_common)
 target_compile_options(jxs_ts_colour_test PRIVATE -Wall -Wextra)
 add_test(NAME jxs-ts-colour COMMAND jxs_ts_colour_test)
-# The vendored units are C11 (see the main CMakeLists); pin it for the same reason.
-set_target_properties(jxs_ts_colour_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 
 # Field check (not a test): feed a captured .ts through the probe and print what it declares. Used
 # to check a capture on disk against what the node signed, without OBS and without a camera.
 add_executable(jxs_range_probe_capture
     tools/jxs_range_probe_capture.c
-    ${PROJECT_SOURCE_DIR}/../source/jxs_range_probe.c
-    ${PROJECT_SOURCE_DIR}/../vendor/jxs/jxs_ts.c
-    ${PROJECT_SOURCE_DIR}/../vendor/jxs/s302m.c)
+    ${PROJECT_SOURCE_DIR}/../source/jxs_range_probe.c)
 target_include_directories(jxs_range_probe_capture PRIVATE
-    ${PROJECT_SOURCE_DIR}/../source
-    ${PROJECT_SOURCE_DIR}/../vendor/jxs)
+    ${PROJECT_SOURCE_DIR}/../source)
+target_link_libraries(jxs_range_probe_capture PRIVATE jxs-common::jxs_common)
 target_compile_options(jxs_range_probe_capture PRIVATE -Wall -Wextra)
 
-# The vendored parser must stay byte-identical to the copy it came from: one definition per
-# constant. Fails the test if a vendored file drifts.
-add_test(NAME vendored-jxs-hash
-    COMMAND ${CMAKE_COMMAND}
-        -DVENDOR_JXS_DIR=${PROJECT_SOURCE_DIR}/../vendor/jxs
-        -P ${CMAKE_CURRENT_SOURCE_DIR}/vendored_jxs_hash.cmake)
+# The old "vendored copy must stay byte-identical" test is gone on purpose: the files are no longer
+# vendored. They are the jxs-common submodule, so there is structurally ONE definition per constant
+# - drift is impossible, not merely checked. See PROJECT.md.
 
 # ---- End-of-file commands ----
 

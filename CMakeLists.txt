@@ -74,6 +74,16 @@ target_compile_features(OpenStudioRecorder_lib PUBLIC cxx_std_20)
 find_package(fmt REQUIRED)
 target_link_libraries(OpenStudioRecorder_lib PRIVATE fmt::fmt)
 
+# ---- The JPEG XS glue: jxs-common (shared with obs-jxs-camera) ----
+# jxs_ts, s302m, jxs_controls, jxs_discovery and the DNS-SD parser live in ONE
+# repository, compiled once and shared verbatim with the OBS plugin - the same
+# pattern rist-cpp uses for the encoder and receiver. It is no longer vendored
+# under vendor/jxs: a second copy is exactly how jc_stream_cfg_t came to mean two
+# things. The library's own tests are off here (the recorder has its own); see
+# external/jxs-common and PROJECT.md.
+set(JXS_COMMON_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory(external/jxs-common)
+
 # ---- The recorder itself ---------------------------------------------------------------
 #
 # One translation-unit set, two front ends. main.cpp is toolkit-free (it drives
@@ -84,42 +94,24 @@ add_library(OpenStudioRecorder_core STATIC
     # The localhost control API's listener. The handler it calls lives in the lib; only this file
     # needs the HTTP library.
     source/control_server.cpp
-    # The recorder's glue onto the vendored JPEG XS demux (plain C).
-    source/jxs_range_probe.c
-    # Vendored verbatim from the OBS plugin (src/mdns/VENDORED.md): the camera
-    # discovery parser and the control-API client. The stack's rule is one parser,
-    # never a third - the discovery code is the encoder's own, compiled as C++.
-    vendor/jxs/jxs_discovery.cpp
-    vendor/jxs/jxs_controls.c
-    # Vendored verbatim from obs-jxs-camera (vendor/jxs/VENDORED.md), which is where the
-    # JPEG XS stream's colour/range parsing lives: the PMT JXS_video_descriptor and the
-    # per-frame jxes box. Copied rather than re-implemented - one definition per constant -
-    # and pinned by a sha256 test (test/vendored_jxs_hash.cmake).
-    vendor/jxs/jxs_ts.c
-    vendor/jxs/s302m.c
-    vendor/jxs/mdns/bridge/mdns.cpp
-    vendor/jxs/mdns/bridge/discovery.cpp)
+    # The recorder's glue onto the shared JPEG XS demux (plain C).
+    source/jxs_range_probe.c)
 
-# The vendored JPEG XS units are C11 (jxs_ts.c uses _Atomic for its counters), exactly as they are
-# compiled in the plugin repo - which sets C_STANDARD 11 for the same files. Pinning it here means a
-# compiler whose default C dialect is older cannot silently reject the vendored copy.
+# The jxs-common library is C11 (jxs_ts.c uses _Atomic for its counters) and pins that
+# itself; the recorder only needs to link the target, which carries its include dirs.
 set_target_properties(OpenStudioRecorder_core PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED ON)
 
 target_compile_features(OpenStudioRecorder_core PUBLIC cxx_std_20)
 target_link_libraries(OpenStudioRecorder_core
-    PUBLIC OpenStudioRecorder_lib fmt::fmt httplib::httplib
+    PUBLIC OpenStudioRecorder_lib fmt::fmt httplib::httplib jxs-common::jxs_common
     PRIVATE Threads::Threads)
 
 target_include_directories(OpenStudioRecorder_core
     PUBLIC
-    ${GSTREAMER_INCLUDE_DIRS}
-    # main.h includes jxs_controls.h, so every consumer of the recorder's headers needs it too.
-    ${CMAKE_CURRENT_SOURCE_DIR}/vendor/jxs
-    # vendor/jxs/mdns so the vendored TUs' "bridge/..." includes resolve exactly as they do in the
-    # plugin repo.
-    PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/vendor/jxs/mdns)
+    ${GSTREAMER_INCLUDE_DIRS})
+    # jxs_controls.h (in main.h) now comes in through jxs-common::jxs_common's PUBLIC
+    # include dirs, not a vendor/ path.
 
 IF (WIN32)
     target_link_libraries(OpenStudioRecorder_core PUBLIC ${GSTREAMER_LIBRARIES})
@@ -174,9 +166,10 @@ if(OSR_UI_QT)
 
     target_include_directories(
         OpenStudioRecorder_ui_qt PUBLIC
-        "${PROJECT_SOURCE_DIR}/source"
-        # main.h reaches jxs_controls.h through this path; the console only needs the header.
-        "${PROJECT_SOURCE_DIR}/vendor/jxs")
+        "${PROJECT_SOURCE_DIR}/source")
+    # jxs_controls.h (reached through main.h) comes from the shared jxs-common target's
+    # PUBLIC include dirs, not vendor/jxs. Header-only use here.
+    target_link_libraries(OpenStudioRecorder_ui_qt PUBLIC jxs-common::jxs_common)
 
     # main.h (osr::Config) pulls GStreamer headers, and they are HEADERS here: the console links the
     # recorder core, never a toolkit's implementation. ${GSTREAMER_INCLUDE_DIRS} only exists on the

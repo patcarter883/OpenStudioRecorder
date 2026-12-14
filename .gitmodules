@@ -1,0 +1,3 @@
+[submodule "external/jxs-common"]
+	path = external/jxs-common
+	url = git@github.com:patcarter883/jxs-common.git
