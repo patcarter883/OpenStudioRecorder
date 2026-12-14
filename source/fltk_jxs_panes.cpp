@@ -215,12 +215,6 @@ static Fl_Choice* g_jxs_stream_res = nullptr;
 static Fl_Choice* g_jxs_stream_fps = nullptr;
 static Fl_Choice* g_jxs_stream_bpp = nullptr;
 static Fl_Choice* g_jxs_stream_audio = nullptr;
-static const char* const kJxsResLabels[] = {"camera default", "1280x720", "1920x1080", "3840x2160"};
-static const char* const kJxsResValues[] = {"", "1280x720", "1920x1080", "3840x2160"};
-static const char* const kJxsFpsLabels[] = {"camera default", "24", "25", "30", "50", "60"};
-static const int kJxsFpsValues[] = {0, 24, 25, 30, 50, 60};
-static const char* const kJxsBppLabels[] = {"camera default", "3 bpp", "4 bpp", "6 bpp", "8 bpp"};
-static const int kJxsBppValues[] = {0, 3, 4, 6, 8};
 static const char* const kJxsAudioLabels[] = {"leave unchanged", "enabled", "disabled"};
 static const int kJxsAudioValues[] = {-1, 1, 0};
 
@@ -361,7 +355,7 @@ void btn_jxs_controls_cb(Fl_Button*, void*)
   }
   g_jxs_ctrl_widgets.clear();
 
-  const int rows = ctrl.n_fields + 9;
+  const int rows = ctrl.n_fields + 11;
   // FLTK stores the label POINTER (Fl_Widget::label(const char*)); only
   // copy_label() duplicates it. ctrl is a local, so every label that points
   // into it must be copied - the window outlives this function.
@@ -449,33 +443,64 @@ void btn_jxs_controls_cb(Fl_Button*, void*)
   g_jxs_dest_port = new Fl_Input(445, y, 60, 25, "port");
   g_jxs_dest_port->value("5001");
 
+  /* Readback: what the camera is ACTUALLY running, read from /api/status with the
+   * shared jc_node_status_stream(), and rendered with jc_stream_status_display() -
+   * the same helper the OBS plugin uses, so both panes agree. The readback is
+   * read-only and harmless if the node is unreachable (it says so, it does not
+   * invent values). */
+  jc_stream_status_t st_now;
+  const bool have_st = jc_node_status_stream(url.c_str(), &st_now);
+  char rb_res[JC_TEXT_MAX], rb_fps[JC_TEXT_MAX], rb_bpp[JC_TEXT_MAX], rb_note[160];
+  jc_stream_status_display(have_st ? &st_now : nullptr, rb_res, sizeof rb_res,
+                           rb_fps, sizeof rb_fps, rb_bpp, sizeof rb_bpp, rb_note,
+                           sizeof rb_note);
+  const std::string rb_text = fmt::format(
+      "Camera now running:  {}  @ {} fps  |  {} bpp   ({})", rb_res, rb_fps, rb_bpp, rb_note);
+  Fl_Box* readback_box = new Fl_Box(15, y + 20, 490, 20, rb_text.c_str());
+  readback_box->copy_label(rb_text.c_str());
+  readback_box->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+
   /* Stream shape. Each choice falls back to "camera default", which sends an
-   * empty value so the node keeps whatever it has. */
-  g_jxs_stream_res = new Fl_Choice(180, y + 30, 150, 25, "Resolution");
-  for (const char* l : kJxsResLabels) g_jxs_stream_res->add(l);
+   * empty value so the node keeps whatever it has. The picker choices come from
+   * jc_stream_pick_list(), the SAME derivation the OBS pane uses. */
+  auto fill_choice = [&](Fl_Choice* ch, enum jc_stream_field field) {
+    ch->add("camera default"); /* index 0 -> send nothing, node keeps its value */
+    char csv[JC_TEXT_MAX];
+    jc_stream_pick_list(field, have_st ? &st_now : nullptr, csv, sizeof csv);
+    for (const char* p = csv; p && *p;) {
+      const char* comma = std::strchr(p, ',');
+      const std::string item(p, comma ? static_cast<size_t>(comma - p) : std::strlen(p));
+      if (!item.empty())
+        ch->add(item.c_str());
+      p = comma ? comma + 1 : nullptr;
+    }
+  };
+
+  g_jxs_stream_res = new Fl_Choice(180, y + 50, 150, 25, "Resolution");
+  fill_choice(g_jxs_stream_res, JC_STREAM_RESOLUTION);
   g_jxs_stream_res->value(0);
-  g_jxs_stream_fps = new Fl_Choice(400, y + 30, 105, 25, "fps");
-  for (const char* l : kJxsFpsLabels) g_jxs_stream_fps->add(l);
+  g_jxs_stream_fps = new Fl_Choice(400, y + 50, 105, 25, "fps");
+  fill_choice(g_jxs_stream_fps, JC_STREAM_FPS);
   g_jxs_stream_fps->value(0);
 
-  g_jxs_stream_bpp = new Fl_Choice(180, y + 60, 150, 25, "Bits/pixel");
-  for (const char* l : kJxsBppLabels) g_jxs_stream_bpp->add(l);
+  g_jxs_stream_bpp = new Fl_Choice(180, y + 80, 150, 25, "Bits/pixel");
+  fill_choice(g_jxs_stream_bpp, JC_STREAM_BPP);
   g_jxs_stream_bpp->value(0);
-  g_jxs_stream_audio = new Fl_Choice(400, y + 60, 105, 25, "Audio");
+  g_jxs_stream_audio = new Fl_Choice(400, y + 80, 105, 25, "Audio");
   for (const char* l : kJxsAudioLabels) g_jxs_stream_audio->add(l);
   g_jxs_stream_audio->value(0);
 
-  Fl_Button* setdest = new Fl_Button(180, y + 90, 130, 25, "Set destination");
+  Fl_Button* setdest = new Fl_Button(180, y + 110, 130, 25, "Set destination");
   setdest->callback((Fl_Callback*)jxs_controls_dest_cb);
-  Fl_Button* apply = new Fl_Button(320, y + 90, 110, 25, "Apply hot");
+  Fl_Button* apply = new Fl_Button(320, y + 110, 110, 25, "Apply hot");
   apply->callback((Fl_Callback*)jxs_controls_apply_cb);
-  new Fl_Box(25, y + 120, 480, 20,
+  new Fl_Box(25, y + 140, 480, 20,
              "restart_required controls are read-only; the destination restarts the stream.");
 
   // --- Match cameras: drive the shared image-match helper on THIS camera (the slave)
   //     against a chosen master. The Pi node is the intended master (the flatter reference).
   g_match_slave_slot = static_cast<size_t>(sel);
-  g_match_master_choice = new Fl_Choice(180, y + 155, 250, 25, "Match master");
+  g_match_master_choice = new Fl_Choice(180, y + 175, 250, 25, "Match master");
   g_match_master_choice->tooltip(
       "The camera to match TO. The Raspberry Pi node is the intended master: it is the flatter "
       "reference (no tone curve), so this camera is bent to it.");
@@ -491,13 +516,13 @@ void btn_jxs_controls_cb(Fl_Button*, void*)
     if (static_cast<int>(reinterpret_cast<intptr_t>(
             g_match_master_choice->menu()[e].user_data())) == def_master)
       g_match_master_choice->value(e);
-  g_match_absolute = new Fl_Check_Button(25, y + 185, 340, 25, "Exposure pinned (score absolute)");
+  g_match_absolute = new Fl_Check_Button(25, y + 205, 340, 25, "Exposure pinned (score absolute)");
   g_match_absolute->tooltip(
       "Off while both cameras are on auto exposure: the shape score is the honest measure then. "
       "On once the exposure is pinned: the absolute score is.");
-  g_match_button = new Fl_Button(180, y + 215, 130, 25, "Match cameras");
+  g_match_button = new Fl_Button(180, y + 235, 130, 25, "Match cameras");
   g_match_button->callback((Fl_Callback*)jxs_controls_match_cb);
-  g_match_status = new Fl_Box(25, y + 245, 480, 20, "Match: idle");
+  g_match_status = new Fl_Box(25, y + 265, 480, 20, "Match: idle");
   g_match_status->copy_label("Match: idle");
   g_match_status->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
 
@@ -520,18 +545,38 @@ static void jxs_controls_dest_cb(Fl_Button*, void*)
   }
   const std::string port_str = fmt::format("{}", port);
 
-  // The stream shape travels with the destination: all four keys restart the
-  // node's stream, so one write covers them and the camera restarts once.
   auto pick_idx = [](Fl_Choice* c, int n) {
     const int v = c ? c->value() : 0;
     return (v >= 0 && v < n) ? v : 0;
   };
+  // The stream shape travels with the destination: all four keys restart the
+  // node's stream, so one write covers them and the camera restarts once.
+  //
+  // The pickers are built from jc_stream_pick_list(), so what each menu index
+  // MEANS is its label text, not a fixed table. Index 0 is "camera default" ->
+  // send nothing (the node keeps its value); any other entry IS the value.
+  auto sel_text = [](Fl_Choice* c) -> const char* {
+    if (!c || c->value() < 0 || c->value() >= c->size())
+      return "";
+    const Fl_Menu_Item& it = c->menu()[c->value()];
+    return it.label() ? it.label() : "";
+  };
+  char fps_buf[16] = "";
+  char bpp_buf[16] = "";
+  const char* res_sel = sel_text(g_jxs_stream_res);
+  const char* fps_sel = sel_text(g_jxs_stream_fps);
+  const char* bpp_sel = sel_text(g_jxs_stream_bpp);
+  if (fps_sel[0] && std::strcmp(fps_sel, "camera default") != 0)
+    std::snprintf(fps_buf, sizeof fps_buf, "%d", atoi(fps_sel));
+  if (bpp_sel[0] && std::strcmp(bpp_sel, "camera default") != 0)
+    std::snprintf(bpp_buf, sizeof bpp_buf, "%d", atoi(bpp_sel));
+
   jc_stream_cfg_t cfg{};
   cfg.dest = dest;
   cfg.port = port_str.c_str();
-  cfg.resolution = kJxsResValues[pick_idx(g_jxs_stream_res, 4)];
-  cfg.fps = kJxsFpsValues[pick_idx(g_jxs_stream_fps, 6)];
-  cfg.bpp = kJxsBppValues[pick_idx(g_jxs_stream_bpp, 5)];
+  cfg.resolution = (res_sel[0] && std::strcmp(res_sel, "camera default") != 0) ? res_sel : "";
+  cfg.fps = atoi(fps_buf);   /* 0 == unchanged */
+  cfg.bpp = atoi(bpp_buf);   /* 0 == unchanged */
   cfg.audio = kJxsAudioValues[pick_idx(g_jxs_stream_audio, 3)];
 
   char resp[JC_TEXT_MAX] = {0};
